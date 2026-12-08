@@ -161,7 +161,7 @@ def direct_prices(frame):
         return frame
     return frame[
         (frame["Тип цены"] == "Публичная") & (frame["Наличие"] == "Доступен к заказу")
-        & frame["Цена за уп."].notna() & frame["Канал"].isin(["Сайт", "Выгрузка Здравсити"])
+        & frame["Цена за уп."].notna() & frame["Канал"].isin(["Сайт", "Выгрузка Здравсити", "ZenRows"])
     ].copy()
 
 
@@ -178,6 +178,11 @@ with st.sidebar:
                          ("BRAVE_SEARCH_API_KEY", "SERPAPI_API_KEY", "THREADS_ACCESS_TOKEN")))
     use_api = st.checkbox("Использовать подключённые API (ИИ и поиск)", value=False, disabled=not api_available,
                           help="Включает ИИ-разметку и доступные поисковые API. Запросы могут оплачиваться по тарифам провайдеров.")
+    zenrows_available = bool(os.getenv("ZENROWS_API_KEY", "").strip())
+    use_zenrows = st.checkbox("ZenRows для Здравсити при 403", value=zenrows_available,
+                             disabled=not zenrows_available,
+                             help="Добавьте ZENROWS_API_KEY в Streamlit Secrets. После отказа сайта "
+                                  "каждая карточка запрашивается через ZenRows один раз с расходом кредитов.")
     with st.expander("Выгрузка Здравсити"):
         st.caption("Сначала проверяем сайт. Для недоступных карточек можно загрузить публичные цены и наличие "
                    "по Москве из согласованной выгрузки за сегодня. Отзывы и фотографии требуют доступа к карточке.")
@@ -190,7 +195,7 @@ with st.sidebar:
         try:
             with st.spinner("Собираю цены, отзывы, промо и материалы…"):
                 collected = run_collection(DATA_DIR, api_key=api_key, use_api=use_api,
-                                           include_internet=include_internet,
+                                           include_internet=include_internet, use_zenrows=use_zenrows,
                                            partner_feed=feed.getvalue() if feed is not None else None)
             st.session_state["pending_report"] = collected["path"]
             st.session_state["collection_result"] = collected
@@ -324,6 +329,8 @@ with price_tab:
     measures[1].metric("Публичных цен в наличии", len(facts))
     measures[2].metric("Аптек с публичной ценой", facts["Площадка"].nunique() if len(facts) else 0)
     st.subheader("Цены аптек в выбранном отчёте")
+    if not current.empty and current["Канал"].eq("ZenRows").any():
+        st.caption(f"Карточек Здравсити получено через ZenRows: {int(current['Канал'].eq('ZenRows').sum())}.")
     if not current.empty:
         table(current[["Площадка", "Товар", "Цена за уп.", "Цена за шт.", "Наличие", "Тип цены",
                        "Город", "Время МСК", "Канал", "Карточка"]].sort_values(["Товар", "Площадка"]))
@@ -338,7 +345,7 @@ with price_tab:
         denied = (current["Площадка"] == "Здравсити") & current["Диагностика"].fillna("").str.startswith("HTTP 403")
         if denied.any():
             st.warning(f"Здравсити отклонил запросы по {int(denied.sum())} карточкам. "
-                       "Для получения цен за сегодня можно загрузить согласованную выгрузку в боковой панели.")
+                       "Подробности проверки доступны в таблице «Все проверки и ссылки».")
             reference = pd.read_csv(EXAMPLE_DIR / "zdravcity_2026-11-26.csv")
             previous = last_zdravcity_checks(current.loc[denied], history, reference)
             if not previous.empty:

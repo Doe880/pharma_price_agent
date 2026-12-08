@@ -59,7 +59,7 @@ def build_payload(heading, selected_skus, city, frames, internet=None):
         if columns <= set(prices):
             available = prices[
                 (prices["Тип цены"] == "Публичная") & (prices["Наличие"] == "Доступен к заказу")
-                & prices["Канал"].isin(["Сайт", "Выгрузка Здравсити"]) & prices["Цена за уп."].notna()
+                & prices["Канал"].isin(["Сайт", "Выгрузка Здравсити", "ZenRows"]) & prices["Цена за уп."].notna()
             ]
     reviews = frames.get("Отзывы по темам", pd.DataFrame())
     unique_reviews = reviews.drop_duplicates("SKU") if "SKU" in reviews else pd.DataFrame()

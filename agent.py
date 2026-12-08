@@ -16,7 +16,7 @@ from http.client import HTTPException
 from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from dotenv import load_dotenv
@@ -164,6 +164,60 @@ def http_diagnostic(exc):
     return " · ".join(details)
 
 
+class NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def zenrows_html(url, key):
+    target = urlsplit(url)
+    if target.scheme != "https" or target.netloc != "zdravcity.ru" or not target.path.startswith("/p_"):
+        raise ValueError("URL вне каталога Здравсити")
+    params = urlencode({"url": url, "apikey": key, "mode": "auto", "proxy_country": "ru"})
+    request = Request("https://api.zenrows.com/v1/?" + params, headers={"Accept": "text/html"})
+    with build_opener(NoRedirectHandler()).open(request, timeout=90) as response:
+        raw = response.read(6_000_001)
+    if len(raw) > 6_000_000:
+        raise ValueError("Слишком большой ответ")
+    return raw.decode("utf-8")
+
+
+def recover_zdravcity(catalog, rows, snapshots):
+    key = os.getenv("ZENROWS_API_KEY", "").strip()
+    if not key:
+        return
+    cards = {card["url"]: card for card in catalog["cards"] if card["source"] == PARTNER}
+    disabled_reason = ""
+    for row in rows:
+        if row["source"] != PARTNER or row["state"] != "error" or not row["error"].startswith("HTTP 403"):
+            continue
+        if disabled_reason:
+            row["error"] += " · ZenRows пропущен: " + disabled_reason
+            continue
+        card = cards[row["url"]]
+        try:
+            html = zenrows_html(card["url"], key)
+        except HTTPError as exc:
+            # The request URL contains the credential. Only record a numeric status.
+            exc.close()
+            detail = {401: "проверьте ключ", 402: "проверьте баланс", 429: "лимит запросов"}.get(exc.code)
+            if detail:
+                disabled_reason = detail
+            row["error"] += f" · ZenRows HTTP {exc.code}" + (f" ({detail})" if detail else "")
+        except (OSError, HTTPException, ValueError):
+            row["error"] += " · ZenRows: ошибка загрузки страницы"
+        else:
+            try:
+                price, state = parse_card(card, catalog["products"][card["sku"]], catalog["city"], html)
+            except ValueError as exc:
+                row["error"] += f" · ZenRows: {exc}"
+                continue
+            row.update(kopecks=price, state=state, channel="zenrows", error="",
+                       observed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            if snapshots is not None:
+                snapshots[card["url"]] = html
+
+
 def collect(catalog, snapshots=None):
     rows = []
     city = catalog["city"]
@@ -188,6 +242,7 @@ def collect(catalog, snapshots=None):
         timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         rows.append(observation(card["source"], card["sku"], city, card["source"], card["url"],
                                 timestamp, "public", price, state, "site", error))
+    recover_zdravcity(catalog, rows, snapshots)
     return rows
 
 
@@ -242,11 +297,6 @@ def read_feed(stream, catalog, day):
     return rows
 
 
-class FeedRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def configured_feed(direct, imports, catalog, day):
     address = os.getenv("ZDRAVCITY_FEED_URL", "").strip()
     covered = {row["sku"] for row in imports if row["channel"] == "partner"}
@@ -262,7 +312,7 @@ def configured_feed(direct, imports, catalog, day):
         token = os.getenv("ZDRAVCITY_FEED_TOKEN", "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        with build_opener(FeedRedirectHandler()).open(Request(address, headers=headers), timeout=20) as response:
+        with build_opener(NoRedirectHandler()).open(Request(address, headers=headers), timeout=20) as response:
             raw = response.read(2_000_001)
         if len(raw) > 2_000_000:
             raise ValueError("CSV превышает 2 МБ")
@@ -329,7 +379,7 @@ def summarize(catalog, current, history, day):
     overview = []
     for sku, spec in catalog["products"].items():
         prices = [row["kopecks"] for row in available if row["sku"] == sku
-                  and row["channel"] in {"site", "partner"} and row["kind"] == "public"]
+                  and row["channel"] in {"site", "partner", "zenrows"} and row["kind"] == "public"]
         overview.append({
             "brand": spec["brand"], "dose": spec["dose"], "pack": spec["pack"],
             "offers": len(prices), "min_rub": min(prices) / 100 if prices else None,
@@ -432,7 +482,7 @@ def add_observations(book, title, rows, products):
                       spec["form"], spec["pack"], TYPES[row["kind"]],
                       price / 100 if price is not None else None,
                       price / 100 / spec["pack"] if price is not None else None,
-                      STATES[row["state"]], time_msk, {"site": "Сайт", "partner": PARTNER_LABEL}.get(row["channel"], "CSV"),
+                      STATES[row["state"]], time_msk, {"site": "Сайт", "partner": PARTNER_LABEL, "zenrows": "ZenRows"}.get(row["channel"], "CSV"),
                       "Открыть", row["error"]])
         index = sheet.max_row
         for column in ("I", "J"):
@@ -459,12 +509,13 @@ def write_report(path, catalog, current, history, overview, changes, note, day, 
         for column in ("E", "F", "G"):
             sheet[f"{column}{sheet.max_row}"].number_format = MONEY_FORMAT
     format_table(sheet, [22, 16, 12, 17, 17, 17, 17], header=2)
-    direct = [r for r in current if r["channel"] == "site"]
+    direct = [r for r in current if r["channel"] in {"site", "zenrows"}]
+    recovered = sum(r["channel"] == "zenrows" for r in direct)
     replaced = sum(r["channel"] == "partner" for r in current)
     errors = sum(r["state"] == "error" for r in direct)
     imports = len(current) - len(direct)
     for line in [
-        f"Прямые проверки: {len(direct) - errors} из {len(direct) + replaced} успешны. Строк из CSV: {imports}.",
+        f"Карточки сайта: {len(direct) - errors} из {len(direct) + replaced} проверены, из них через ZenRows: {recovered}. Строк из CSV: {imports}.",
         "В сводке только публичные цены в наличии с сайта или из согласованной выгрузки Здравсити.",
         "«Изменения» сравнивает цены той же карточки, продавца и типа за вчера по Москве.",
         "Ozon и Ютека подключаются через CSV. Условия и типы цен доступны на листе «Проверки».",

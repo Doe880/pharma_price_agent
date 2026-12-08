@@ -17,7 +17,7 @@ def last_zdravcity_checks(failed, history, reference):
     matches = attempts.merge(sources[keys + ["Канал", "Наличие", "Время МСК", "Цена за уп.", "Источник данных"]],
                              on=keys, how="inner")
     valid = matches[
-        matches["Канал"].isin(["Сайт", "Выгрузка Здравсити"])
+        matches["Канал"].isin(["Сайт", "Выгрузка Здравсити", "ZenRows"])
         & matches["Наличие"].isin(["Доступен к заказу", "Нет в наличии"])
         & matches["Время МСК"].le(matches["Время отказа"])
     ]

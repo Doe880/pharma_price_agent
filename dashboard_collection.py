@@ -60,7 +60,7 @@ def partner_template(catalog):
     return output.getvalue().encode("utf-8-sig")
 
 
-def run_collection(data_dir, api_key='', use_api=False, include_internet=True, partner_feed=None):
+def run_collection(data_dir, api_key='', use_api=False, include_internet=True, partner_feed=None, use_zenrows=False):
     data_dir = Path(data_dir).resolve()
     with collection_guard(data_dir):
         stamp = datetime.now(timezone(timedelta(hours=3))).strftime('%Y-%m-%d_%H%M%S')
@@ -93,6 +93,8 @@ def run_collection(data_dir, api_key='', use_api=False, include_internet=True, p
                     json.dump(config, handle, ensure_ascii=False)
                 command.extend(['--internet-config', str(temporary)])
             environment = dict(os.environ)
+            if not use_zenrows:
+                environment["ZENROWS_API_KEY"] = ""
             if api_key:
                 environment['OPENAI_API_KEY'] = api_key.strip()
             # Pass credentials only via the child's environment, never via its arguments.
