@@ -25,6 +25,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+import uteka
 from product_utils import matches_name
 
 ROOT = Path(__file__).resolve().parent
@@ -171,8 +172,10 @@ class NoRedirectHandler(HTTPRedirectHandler):
 
 def zenrows_html(url, key):
     target = urlsplit(url)
-    if target.scheme != "https" or target.netloc != "zdravcity.ru" or not target.path.startswith("/p_"):
-        raise ValueError("URL вне каталога Здравсити")
+    allowed = ((target.netloc == "zdravcity.ru" and target.path.startswith("/p_")) or
+               (target.netloc == "uteka.ru" and re.fullmatch(r"/product/[a-z0-9-]+-\d+/", target.path)))
+    if target.scheme != "https" or not allowed or target.query or target.fragment:
+        raise ValueError("URL вне разрешённых карточек")
     params = urlencode({"url": url, "apikey": key, "mode": "auto", "proxy_country": "ru"})
     request = Request("https://api.zenrows.com/v1/?" + params, headers={"Accept": "text/html"})
     with build_opener(NoRedirectHandler()).open(request, timeout=90) as response:
@@ -182,14 +185,24 @@ def zenrows_html(url, key):
     return raw.decode("utf-8")
 
 
-def recover_zdravcity(catalog, rows, snapshots):
+def read_offer(catalog, card, html):
+    spec = catalog["products"][card["sku"]]
+    if card["source"] == uteka.SOURCE:
+        price, state, details = uteka.extract(html, card, spec, catalog["city"])
+        return dict(kopecks=price, state=state, uteka=details)
+    price, state = parse_card(card, spec, catalog["city"], html)
+    return dict(kopecks=price, state=state)
+
+
+def recover_zenrows(catalog, rows, snapshots):
     key = os.getenv("ZENROWS_API_KEY", "").strip()
     if not key:
         return
-    cards = {card["url"]: card for card in catalog["cards"] if card["source"] == PARTNER}
+    cards = {card["url"]: card for card in catalog["cards"] if card["source"] in {PARTNER, uteka.SOURCE}}
     disabled_reason = ""
     for row in rows:
-        if row["source"] != PARTNER or row["state"] != "error" or not row["error"].startswith("HTTP 403"):
+        blocked = row["error"].startswith("HTTP 403") or row["error"] == "Страница проверки доступа Ютеки"
+        if row["source"] not in {PARTNER, uteka.SOURCE} or row["state"] != "error" or not blocked:
             continue
         if disabled_reason:
             row["error"] += " · ZenRows пропущен: " + disabled_reason
@@ -208,11 +221,11 @@ def recover_zdravcity(catalog, rows, snapshots):
             row["error"] += " · ZenRows: ошибка загрузки страницы"
         else:
             try:
-                price, state = parse_card(card, catalog["products"][card["sku"]], catalog["city"], html)
+                offer = read_offer(catalog, card, html)
             except ValueError as exc:
                 row["error"] += f" · ZenRows: {exc}"
                 continue
-            row.update(kopecks=price, state=state, channel="zenrows", error="",
+            row.update(offer, channel="zenrows", error="",
                        observed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
             if snapshots is not None:
                 snapshots[card["url"]] = html
@@ -224,14 +237,15 @@ def collect(catalog, snapshots=None):
     for index, card in enumerate(catalog["cards"]):
         if index:
             time.sleep(1)
-        error = ""
+        kind = "from" if card["source"] == uteka.SOURCE else "public"
+        row = observation(card["source"], card["sku"], city, card["source"], card["url"],
+                          "", kind, None, "error", "site")
         try:
             html = fetch_html(card["url"])
             if snapshots is not None:
                 snapshots[card["url"]] = html
-            price, state = parse_card(card, catalog["products"][card["sku"]], city, html)
-        except (OSError, ValueError) as exc:
-            price, state = None, "error"
+            row.update(read_offer(catalog, card, html))
+        except (OSError, HTTPException, ValueError) as exc:
             if isinstance(exc, HTTPError):
                 error = http_diagnostic(exc)
                 exc.close()
@@ -239,10 +253,10 @@ def collect(catalog, snapshots=None):
                 error = "Сетевая ошибка или тайм-аут"
             else:
                 error = str(exc)[:250]
-        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        rows.append(observation(card["source"], card["sku"], city, card["source"], card["url"],
-                                timestamp, "public", price, state, "site", error))
-    recover_zdravcity(catalog, rows, snapshots)
+            row["error"] = error
+        row["observed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        rows.append(row)
+    recover_zenrows(catalog, rows, snapshots)
     return rows
 
 
@@ -343,7 +357,19 @@ def apply_feed(direct, imports):
             current.append(dict(fallback, error=f'{row["error"]} · попытка {row["observed_at"]}'))
         else:
             current.append(row)
-    current.extend(row for row in imports if row["channel"] != "partner")
+    # A legacy CSV may have the same database key as a new Uteka card.
+    def key(row):
+        return tuple(row[k] for k in ("source", "sku", "city", "seller", "kind"))
+
+    positions = {key(row): i for i, row in enumerate(current)}
+    for row in imports:
+        if row["channel"] == "partner":
+            continue
+        index = positions.get(key(row))
+        if index is None:
+            current.append(row)
+        elif current[index]["state"] == "error":
+            current[index] = row
     return current
 
 
@@ -363,15 +389,35 @@ def save_run(database, run_id, rows):
                 :kind, :kopecks, :state, :channel, :error
             )
         """, [dict(row, run_id=run_id) for row in rows])
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS uteka_metrics (
+                run_id TEXT, sku TEXT, city TEXT, details TEXT NOT NULL,
+                PRIMARY KEY (run_id, sku, city)
+            )
+        """)
+        connection.executemany("INSERT INTO uteka_metrics VALUES (?, ?, ?, ?)", [
+            (run_id, r["sku"], r["city"], json.dumps(r["uteka"], ensure_ascii=False))
+            for r in rows if "uteka" in r
+        ])
         connection.row_factory = sqlite3.Row
-        return [dict(row) for row in connection.execute(
-            "SELECT * FROM observations WHERE city = ? ORDER BY run_id, source, sku, seller, kind",
-            (rows[0]["city"],),
-        )]
+        history = []
+        for record in connection.execute("""
+                SELECT o.*, u.details FROM observations o
+                LEFT JOIN uteka_metrics u ON o.source = ? AND o.channel IN ('site', 'zenrows')
+                    AND u.run_id = o.run_id AND u.sku = o.sku AND u.city = o.city
+                WHERE o.city = ? ORDER BY o.run_id, o.source, o.sku, o.seller, o.kind
+                """, (uteka.SOURCE, rows[0]["city"])):
+            row = dict(record)
+            details = row.pop("details")
+            if details:
+                row["uteka"] = json.loads(details)
+            history.append(row)
+        return history
 
 
 def comparison_key(row):
-    return (row["channel"], row["source"], row["sku"], row["seller"], row["kind"], row["url"])
+    channel = "site" if row["source"] == uteka.SOURCE and row["channel"] == "zenrows" else row["channel"]
+    return (channel, row["source"], row["sku"], row["seller"], row["kind"], row["url"])
 
 
 def summarize(catalog, current, history, day):
@@ -407,12 +453,12 @@ def summarize(catalog, current, history, day):
     return overview, changes
 
 
-def openai_note(overview, changes, total, errors):
+def openai_note(overview, changes, total, errors, coverage=None):
     model = os.getenv("OPENAI_MODEL", "gpt-6-luna")
     key = os.getenv("OPENAI_API_KEY")
     if not key:
         return "Сводка ИИ пропущена. Задайте OPENAI_API_KEY, чтобы включить её."
-    if not any(row["offers"] for row in overview):
+    if not any(row["offers"] for row in overview) and not any(r["Цена от"] for r in coverage or []):
         return "Сводка ИИ пропущена. В этом запуске отсутствуют проверенные предложения в наличии."
     direct_changes = [change for change in changes if change["source"] not in SOURCES]
     payload = {
@@ -421,10 +467,13 @@ def openai_note(overview, changes, total, errors):
             "Напиши краткий комментарий на русском для коммерческого отчёта о мониторинге аптек. "
             "Используй только переданные агрегаты. Не копируй числовые значения, они уже есть в таблице. "
             "Не делай выводов о рынке, спросе, лечении или причинах изменений. "
+            "Отдельно отметь динамику цены от и числа аптек Ютеки относительно указанной базы. "
+            "Не суммируй аптеки разных SKU. Пропуски не означают нулевое наличие. "
             "Отметь неполное покрытие, если есть ошибки. Максимум три коротких предложения."
         ),
         "input": json.dumps({"overview": overview, "day_over_day": direct_changes,
-                             "cards": total, "errors": errors}, ensure_ascii=False),
+                             "uteka": [{k: v for k, v in r.items() if k != "Карточка"} for r in coverage or []],
+                             "cards": total, "errors": errors}, ensure_ascii=False, default=str),
         "max_output_tokens": 350,
     }
     request = Request("https://api.openai.com/v1/responses",
@@ -495,6 +544,31 @@ def add_observations(book, title, rows, products):
     sheet.auto_filter.ref = sheet.dimensions
 
 
+def add_uteka(book, current, history):
+    latest, timeline, networks = uteka.coverage(current, history, MSK)
+    if not latest:
+        return
+    tables = [
+        ("Аптечное покрытие", list(latest[0]), [list(row.values()) for row in latest], [4, 5, 8]),
+        ("История покрытия", ["SKU", "Город", "Время МСК", "Аптек в наличии", "Цена от", "Средняя цена"],
+         timeline, [5, 6]),
+        ("Цены сетей Ютека", ["SKU", "Город", "Сеть", "Тип цены", "Цена", "Время МСК", "Карточка"],
+         networks, [5]),
+    ]
+    for name, headers, rows, currency in tables:
+        sheet = book.create_sheet(name)
+        sheet.append(headers)
+        for values in rows:
+            sheet.append(values)
+            for column in currency:
+                sheet.cell(sheet.max_row, column).number_format = MONEY_FORMAT
+            if headers[-1] == "Карточка":
+                cell = sheet.cell(sheet.max_row, len(headers))
+                cell.hyperlink, cell.value = values[-1], "Открыть"
+                cell.style = "Hyperlink"
+        format_table(sheet, [30 if h in {"SKU", "Сеть"} else 23 if "МСК" in h else 17 for h in headers])
+
+
 def write_report(path, catalog, current, history, overview, changes, note, day, research=None, internet=None):
     book = Workbook()
     sheet = book.active
@@ -518,7 +592,7 @@ def write_report(path, catalog, current, history, overview, changes, note, day, 
         f"Карточки сайта: {len(direct) - errors} из {len(direct) + replaced} проверены, из них через ZenRows: {recovered}. Строк из CSV: {imports}.",
         "В сводке только публичные цены в наличии с сайта или из согласованной выгрузки Здравсити.",
         "«Изменения» сравнивает цены той же карточки, продавца и типа за вчера по Москве.",
-        "Ozon и Ютека подключаются через CSV. Условия и типы цен доступны на листе «Проверки».",
+        "Минимумы Ютеки показаны отдельно на листе «Аптечное покрытие». Изменения там рассчитаны к предыдущему замеру с числом аптек.",
         "Комментарий ИИ",
         note,
     ]:
@@ -532,6 +606,7 @@ def write_report(path, catalog, current, history, overview, changes, note, day, 
     add_observations(book, "Проверки", current, catalog["products"])
     visible_history = [row for row in history if row["sku"] in catalog["products"]]
     add_observations(book, "История", visible_history, catalog["products"])
+    add_uteka(book, current, visible_history)
     delta = book.create_sheet("Изменения")
     delta.append(["Площадка", "Продавец", "Препарат", "Дозировка", "Шт. в уп.",
                   "Тип цены", "Цена вчера", "Цена сейчас", "Изменение, %"])
@@ -600,7 +675,7 @@ def main():
     overview, changes = summarize(catalog, current, history, day)
     errors = sum(row["state"] == "error" for row in direct)
     note = ("Сводка ИИ отключена для этого запуска." if args.no_ai
-            else openai_note(overview, changes, len(direct), errors))
+            else openai_note(overview, changes, len(direct), errors, uteka.coverage(current, history, MSK)[0]))
     output = args.output or args.data_dir / f"prices_{now:%Y-%m-%d_%H%M%S_%f}.xlsx"
     output.parent.mkdir(parents=True, exist_ok=True)
     research = None

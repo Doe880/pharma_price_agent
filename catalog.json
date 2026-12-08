@@ -59,6 +59,12 @@
       "url": "https://apteka.ru/product/galavit-100-mg-10-sht-suppozitorii-rektalnye-5e326763ca7bdc000192c629/"
     },
     {
+      "source": "Ютека",
+      "sku": "galavit-100-10",
+      "id": "297445",
+      "url": "https://uteka.ru/product/galavit-297445/"
+    },
+    {
       "source": "Здравсити",
       "sku": "galavit-100-10",
       "id": "24897",
@@ -69,6 +75,12 @@
       "sku": "galavit-powder-100-5",
       "id": "5e326778ca7bdc000192c6c2",
       "url": "https://apteka.ru/product/galavit-100-mg-poroshok-dlya-prigotovleniya-rastvora-flakon-5-sht-5e326778ca7bdc000192c6c2/"
+    },
+    {
+      "source": "Ютека",
+      "sku": "galavit-powder-100-5",
+      "id": "9207",
+      "url": "https://uteka.ru/product/galavit-9207/"
     },
     {
       "source": "Здравсити",
@@ -89,6 +101,12 @@
       "url": "https://apteka.ru/product/instigo-dlya-nego-30-sht-kapsuly-massoj-395-mg-693abc2f6473d7524a19d78a/"
     },
     {
+      "source": "Ютека",
+      "sku": "instigo-men-395-30",
+      "id": "434917",
+      "url": "https://uteka.ru/product/instigo-dlya-nego-434917/"
+    },
+    {
       "source": "Здравсити",
       "sku": "instigo-men-395-30",
       "id": "356053",
@@ -101,6 +119,12 @@
       "url": "https://apteka.ru/product/instigo-dlya-nee-30-sht-kapsuly-massoj-675-mg-693abeb56473d7524a1b7043/"
     },
     {
+      "source": "Ютека",
+      "sku": "instigo-women-675-30",
+      "id": "434916",
+      "url": "https://uteka.ru/product/instigo-dlya-nee-434916/"
+    },
+    {
       "source": "Здравсити",
       "sku": "instigo-women-675-30",
       "id": "356052",
@@ -111,6 +135,12 @@
       "sku": "hepiklim-forte-645-30",
       "id": "690455682030b5e802f5b29d",
       "url": "https://apteka.ru/product/xepiklim-forte-30-sht-kapsuly-massoj-645-mg-690455682030b5e802f5b29d/"
+    },
+    {
+      "source": "Ютека",
+      "sku": "hepiklim-forte-645-30",
+      "id": "434815",
+      "url": "https://uteka.ru/product/khepiklim-forte-434815/"
     },
     {
       "source": "Здравсити",

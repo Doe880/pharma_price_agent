@@ -23,7 +23,7 @@ from dashboard_summary import build_payload
 class ZenRowsTests(unittest.TestCase):
     def setUp(self):
         catalog = json.loads((agent.ROOT / "catalog.json").read_text(encoding="utf-8"))
-        self.card = catalog["cards"][-1]
+        self.card = next(c for c in catalog["cards"] if c["source"] == "Здравсити" and c["sku"] == "hepiklim-forte-645-30")
         self.catalog = dict(catalog, cards=[self.card])
         self.url = self.card["url"]
         self.item = {"@type": "Product", "sku": self.card["id"], "name": "Хепиклим Форте капсулы 0,645г 30шт",
@@ -87,7 +87,7 @@ class ZenRowsTests(unittest.TestCase):
         denied = {"source": "Здравсити", "state": "error", "error": "HTTP 403", "url": self.url}
         rows = [denied.copy(), denied.copy()]
         with patch.object(agent, "zenrows_html", side_effect=HTTPError("test-key", 401, "test-key", {}, None)) as get:
-            agent.recover_zdravcity(self.catalog, rows, None)
+            agent.recover_zenrows(self.catalog, rows, None)
         get.assert_called_once()
         self.assertIn("401", rows[0]["error"])
         self.assertNotIn("test-key", str(rows))

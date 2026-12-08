@@ -102,7 +102,8 @@ def table(frame, message="Данных для выбранных фильтро�
     groups = {
         "link": ("Источник", "Источник 1", "Источник 2", "Источник A", "Источник Б", "Карточка", "Выдача"),
         "rate": ("Доля", "Доля топ‑10", "Скидка", "Макс. скидка"),
-        "money": ("Цена за уп.", "Цена за шт.", "Цена", "Зачёркнутая цена", "Цена вчера", "Цена сейчас"),
+        "money": ("Цена за уп.", "Цена за шт.", "Цена", "Зачёркнутая цена", "Цена вчера", "Цена сейчас",
+                  "Цена от", "Средняя цена", "Изменение цены от"),
         "points": ("Изменение, п.п.", "Изменение, %"),
     }
     frame = frame.copy()
@@ -159,10 +160,13 @@ def ensure_prices(frame):
 def direct_prices(frame):
     if frame.empty:
         return frame
-    return frame[
-        (frame["Тип цены"] == "Публичная") & (frame["Наличие"] == "Доступен к заказу")
+    minimum = frame["Площадка"].eq("Ютека") & frame["Тип цены"].eq("От")
+    result = frame[
+        (frame["Тип цены"].eq("Публичная") | minimum) & (frame["Наличие"] == "Доступен к заказу")
         & frame["Цена за уп."].notna() & frame["Канал"].isin(["Сайт", "Выгрузка Здравсити", "ZenRows"])
     ].copy()
+    result.loc[result["Площадка"].eq("Ютека"), "Площадка"] = "Ютека · от"
+    return result
 
 
 st.title("Мониторинг аптечных витрин")
@@ -179,10 +183,10 @@ with st.sidebar:
     use_api = st.checkbox("Использовать подключённые API (ИИ и поиск)", value=False, disabled=not api_available,
                           help="Включает ИИ-разметку и доступные поисковые API. Запросы могут оплачиваться по тарифам провайдеров.")
     zenrows_available = bool(os.getenv("ZENROWS_API_KEY", "").strip())
-    use_zenrows = st.checkbox("ZenRows для Здравсити при 403", value=zenrows_available,
+    use_zenrows = st.checkbox("ZenRows для Здравсити и Ютеки при 403", value=zenrows_available,
                              disabled=not zenrows_available,
                              help="Добавьте ZENROWS_API_KEY в Streamlit Secrets. После отказа сайта "
-                                  "каждая карточка запрашивается через ZenRows один раз с расходом кредитов.")
+                                  "до 5 запросов на площадку за сбор с расходом кредитов ZenRows.")
     with st.expander("Выгрузка Здравсити"):
         st.caption("Сначала проверяем сайт. Для недоступных карточек можно загрузить публичные цены и наличие "
                    "по Москве из согласованной выгрузки за сегодня. Отзывы и фотографии требуют доступа к карточке.")
@@ -248,8 +252,8 @@ if not selected_skus:
     st.info("Выберите хотя бы один товар в боковой панели.")
     st.stop()
 
-summary_tab, price_tab, review_tab, audit_tab, promo_tab, internet_tab = st.tabs(
-    ["ИИ-сводка", "Цены", "Отзывы", "Аудит карточек", "Промо", "Интернет"]
+summary_tab, price_tab, coverage_tab, review_tab, audit_tab, promo_tab, internet_tab = st.tabs(
+    ["ИИ-сводка", "Цены", "Аптечное покрытие", "Отзывы", "Аудит карточек", "Промо", "Интернет"]
 )
 
 with summary_tab:
@@ -258,7 +262,7 @@ with summary_tab:
                "Готовая сводка сохраняется для этой выборки.")
     scoped = {name: filters(frame, geo=name not in {"Отзывы по темам", "Аудит карточек"})
               for name, frame in frames.items()
-              if name in {"Проверки", "Отзывы по темам", "Видимость", "Аудит карточек",
+              if name in {"Проверки", "Аптечное покрытие", "Отзывы по темам", "Видимость", "Аудит карточек",
                           "Календарь промо", "Частота промо"}}
     selected_brands = brand_mentions(" ".join(PRODUCTS[sku]["brand"] for sku in selected_skus),
                                      load_internet_config()["all_brands"])
@@ -319,6 +323,7 @@ with summary_tab:
         st.caption("Сверяйте выводы с графиками и первоисточниками.")
 
 
+coverage = filters(data("Аптечное покрытие"))
 with price_tab:
     current = ensure_prices(filters(data("Проверки")))
     history = ensure_prices(filters(data("История")))
@@ -326,21 +331,27 @@ with price_tab:
     historic = direct_prices(history)
     measures = st.columns(3)
     measures[0].metric("Карточек проверено", len(current))
-    measures[1].metric("Публичных цен в наличии", len(facts))
-    measures[2].metric("Аптек с публичной ценой", facts["Площадка"].nunique() if len(facts) else 0)
+    measures[1].metric("Цен в наличии", len(facts))
+    measures[2].metric("Площадок с ценами", facts["Площадка"].nunique() if len(facts) else 0)
     st.subheader("Цены аптек в выбранном отчёте")
     if not current.empty and current["Канал"].eq("ZenRows").any():
-        st.caption(f"Карточек Здравсити получено через ZenRows: {int(current['Канал'].eq('ZenRows').sum())}.")
+        st.caption(f"Карточек получено через ZenRows: {int(current['Канал'].eq('ZenRows').sum())}.")
     if not current.empty:
         table(current[["Площадка", "Товар", "Цена за уп.", "Цена за шт.", "Наличие", "Тип цены",
                        "Город", "Время МСК", "Канал", "Карточка"]].sort_values(["Товар", "Площадка"]))
+    if not coverage.empty:
+        st.caption("Ютека показывает минимальную цену среди аптек. Она отмечена «от» и не входит в медиану Excel.")
+        with st.expander("Ютека · средняя цена и предложения аптечных сетей"):
+            table(coverage[["Товар", "Город", "Цена от", "Средняя цена", "Аптек в наличии", "Карточка"]])
+            networks = filters(data("Цены сетей Ютека"))
+            table(networks.drop(columns=["SKU"], errors="ignore"), "Отдельные предложения сетей не получены.")
     st.subheader("Цена за упаковку")
     if len(facts):
         frame = facts.assign(**{"Витрина": facts["Площадка"] + " · " + facts["Город"]}) if city == "Все города" else facts
         series = "Витрина" if city == "Все города" else "Площадка"
         chart(grouped_bars(frame, "Товар", "Цена за уп.", series, ".2f"))
     else:
-        st.info("В этой выборке нет подтверждённых публичных цен с наличием.")
+        st.info("В этой выборке нет подтверждённых цен с наличием.")
     if {"Площадка", "Диагностика"} <= set(current):
         denied = (current["Площадка"] == "Здравсити") & current["Диагностика"].fillna("").str.startswith("HTTP 403")
         if denied.any():
@@ -354,7 +365,8 @@ with price_tab:
     st.subheader("История цен")
     if not historic.empty:
         historic = historic.dropna(subset=["Время МСК"])
-        historic["Серия"] = historic["Площадка"] + " · " + historic["Товар"] + " · " + historic["Город"] + " · " + historic["Канал"]
+        historic["Серия"] = historic["Площадка"] + " · " + historic["Товар"] + " · " + historic["Город"]
+        historic.loc[historic["Канал"].eq("Выгрузка Здравсити"), "Серия"] += " · выгрузка"
         if not historic.empty:
             visual = historic[["Время МСК", "Цена за уп.", "Серия", "Товар", "Площадка", "Город"]].rename(
                 columns={"Время МСК": "observed", "Цена за уп.": "amount"}
@@ -379,6 +391,38 @@ with price_tab:
         st.caption("История появляется после первого успешного сбора.")
     with st.expander("Все проверки и ссылки"):
         table(current)
+
+with coverage_tab:
+    st.subheader("Наличие в аптеках по данным Ютеки")
+    if "Аптечное покрытие" not in frames:
+        st.info("В этом отчёте нет данных Ютеки. Нажмите «Собрать свежие данные» в боковой панели.")
+    elif coverage.empty:
+        st.info("Для выбранных товаров и города в отчёте нет карточек Ютеки.")
+    else:
+        st.caption("Каждая строка показывает число аптек с конкретной упаковкой. Одна аптека может продавать несколько товаров. "
+                   "Изменения рассчитаны к предыдущей проверке с известным числом аптек для той же карточки и города.")
+        table(coverage[["Товар", "Город", "Аптек в наличии", "Изменение аптек", "Цена от", "Изменение цены от",
+                        "Средняя цена", "Время МСК", "База сравнения МСК", "Карточка"]])
+        missing = int(coverage["Аптек в наличии"].isna().sum())
+        if missing:
+            st.warning(f"Число аптек не получено для {missing} из {len(coverage)} карточек. "
+                       "Пустые значения не означают отсутствие товара. Подробности — «Цены» → «Все проверки и ссылки».")
+        trend = filters(data("История покрытия"))
+        if not trend.empty:
+            trend = trend.dropna(subset=["Время МСК", "Аптек в наличии"]).copy()
+            trend["Серия"] = trend["Товар"] + " · " + trend["Город"]
+            st.subheader("Динамика числа аптек")
+            with alt.data_transformers.enable("default", max_rows=None):
+                chart(alt.Chart(trend).mark_line(point=True).encode(
+                    x=alt.X("Время МСК:T", title="Дата и время, МСК"),
+                    y=alt.Y("Аптек в наличии:Q", title="Аптек с товаром", axis=alt.Axis(format="d")),
+                    color=alt.Color("Серия:N", title=None, scale=alt.Scale(range=PALETTE)),
+                    tooltip=["Товар", "Город", alt.Tooltip("Время МСК:T", format="%d.%m.%Y %H:%M"),
+                             "Аптек в наличии:Q", "Цена от:Q", "Средняя цена:Q"]))
+            if not trend["Серия"].duplicated().any():
+                st.caption("Пока есть по одному замеру. Динамика появится после следующего успешного сбора.")
+            with st.expander("История измерений"):
+                table(trend.drop(columns=["SKU", "Серия"]).sort_values("Время МСК", ascending=False))
 
 with review_tab:
     st.subheader("Тексты отзывов покупателей")
@@ -413,6 +457,10 @@ with review_tab:
         by_source = texts["Аптека"].value_counts()
         st.caption(" · ".join(f"{name}: {by_source.get(name, 0)}" for name in review_sources))
         table(texts.drop(columns=["SKU", "Бренд"]), row_height=100)
+    if not coverage.empty:
+        st.subheader("Рейтинг и отзывы на Ютеке")
+        st.caption("Счётчик сайта может включать больше отзывов, чем доступно текстов на странице.")
+        table(coverage[["Товар", "Рейтинг", "Отзывов на сайте", "Время МСК", "Карточка"]])
     st.subheader("Анализ тем")
     reviews = filters(data("Отзывы по темам"), geo=False)
     if reviews.empty:

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from lxml import etree
 
 from research_ai import CONTACTS, MECHANICS, TOPICS, Luna
+import uteka
 from research_cards import archived_zdravcity_reviews, audit_cards, digest, get_reviews, inspect_document, promo_items
 from research_visibility import prepare_visibility, visibility_report
 
@@ -28,7 +29,11 @@ def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
         try:
             if url not in pages:
                 raise ValueError("Карточка не загрузилась")
-            document, item = inspect_document(pages[url], card)
+            if source == uteka.SOURCE:
+                document = None
+                item = uteka.extract(pages[url], card, catalog["products"][sku], catalog["city"], reviews=True)
+            else:
+                document, item = inspect_document(pages[url], card)
         except (ValueError, etree.ParserError) as exc:
             diagnostics.append(["Карточка", source, sku, str(exc), url])
             continue
@@ -52,6 +57,8 @@ def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
         diagnostics.append(["Отзывы", source, sku,
                             f"Получено текстов: {len(rows)}. Счётчик сайта: {aggregate.get('reviewCount', 'н/д')}.",
                             review_url])
+        if source == uteka.SOURCE:
+            continue
         title = document.xpath("//title/text()")
         if catalog["city"] == "Москва" and title and "в москве" in title[0].casefold():
             found = promo_items(document, item, card)
@@ -180,6 +187,8 @@ def promo_report(connection, promotions, luna, catalog, checked, day):
                          row["url"]])
     summary = []
     for card in catalog["cards"]:
+        if card["source"] == uteka.SOURCE:
+            continue
         identity = card["source"], card["sku"]
         coverage = connection.execute("""
             SELECT COUNT(*) FROM promo_coverage WHERE city=? AND source=? AND sku=? AND day BETWEEN ? AND ?
