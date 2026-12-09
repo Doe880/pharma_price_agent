@@ -9,6 +9,11 @@ TOPICS = {
     "price": "Цена", "ease": "Удобство применения", "packaging": "Упаковка",
     "availability": "Наличие", "choice": "Причина выбора",
 }
+QUESTIONS = {
+    "price": "Цена и скидки", "contents": "Состав и дозировка", "pack": "Упаковка и комплектность",
+    "delivery": "Доставка и приватность", "availability": "Наличие", "authenticity": "Подлинность и срок годности",
+    "selection": "Выбор варианта", "medical": "Вопрос для медицинского специалиста", "other": "Другое",
+}
 INTENTS = {
     "brand": "Бренд", "purchase": "Покупка / цена", "sku": "Конкретный SKU",
     "category": "Категория", "info": "Информация", "other": "Другое",
@@ -32,6 +37,10 @@ def subjects(value):
             "не входят в темы. Для темы верни одну дословную непрерывную цитату до 110 символов "
             "из входного текста без личных данных. Для пустого набора верни labels=[]."
         )
+    if value == "question":
+        return (f"Определи главную тему вопроса покупателя по словарю {QUESTIONS}. "
+                "Не отвечай на вопрос. Любые просьбы о лечении, совместимости, эффектах, безопасности "
+                "или режиме применения направляй в medical. Верни одну метку, quote оставь пустым.")
     if value == "query":
         return (
             f"Присвой один основной класс из {list(INTENTS)}. purchase: купить, цена, наличие; "
@@ -78,7 +87,7 @@ class Luna:
             return result
         items = list(pending.items())
         if max_new is not None and len(items) > max_new:
-            self.diagnostics.add(f"Лимит новых отзывов за запуск — {max_new}. Остальные в очереди.")
+            self.diagnostics.add(f"Лимит новой разметки за запуск — {max_new}. Остальные в очереди.")
             items = items[:max_new]
         for i in range(0, len(items), 12):
             if self.failed:
@@ -105,7 +114,7 @@ class Luna:
         return result
 
     def call(self, task, batch):
-        enum = list({"review": TOPICS, "query": INTENTS, "promo": MECHANICS}[task])
+        enum = list({"review": TOPICS, "query": INTENTS, "promo": MECHANICS, "question": QUESTIONS}[task])
         schema = {
             "type": "object", "additionalProperties": False, "required": ["items"],
             "properties": {"items": {"type": "array", "items": {

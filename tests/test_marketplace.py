@@ -1,0 +1,187 @@
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from openpyxl import load_workbook
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import agent
+import dashboard_collection
+import marketplace as mp
+import dashboard_summary
+from research_ai import Luna
+
+CATALOG = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8"))
+SKU = "hepiklim-forte-645-30"
+SPEC = CATALOG["products"][SKU]
+OFFER = mp.validate_links({})[mp.OZ + "|" + SKU][0]
+WB = "https://www.wildberries.ru/catalog/999999999/detail.aspx"
+NAME = "Хепиклим Форте источник фитоэстрогенов капсулы №30"
+OZ_PAGE = f"""<title>Купить</title><div>Москва</div><p>Артикул: 152369555</p>
+<h1>{NAME}</h1><a>4.8 • 319 отзывов</a><a>7 вопросов</a>
+<div data-widget="webPrice"><span>1 415 ₽</span> С банками <span>1 459 ₽</span> С другими банками
+<del>2 000 ₽</del> 48 ₽ за 1 шт</div><button>В корзину</button>
+<a href="/seller/test/">Продавец А</a>"""
+WB_PAGE = f"""<link rel="canonical" href="{WB}"><h1>Хепиклим форте 30 капсул</h1>
+<div class="price-block"><span class="price-block__wallet-price">1 100 ₽</span>
+<span class="price-block__final-price">1 200 ₽</span><del>1 500 ₽</del></div>
+<p>Купить сейчас</p><a href="/seller/12345">Магазин Б</a>"""
+QUESTIONS = f"""<p>1 июля 2026</p><a href="{OFFER}question/abc/">Какой срок годности?</a>
+<a href="/product/drug-777777/question/abc/">Чужой вопрос?</a><p>Ответ продавца</p>"""
+REVIEWS = f"""<link rel="canonical" href="{OFFER}reviews/"><p>10 мая 2026</p>
+<a href="{OFFER}">Количество в упаковке, шт: 30</a>Хорошая упаковка test@example.com
+<div>Вам помог этот отзыв?</div><p>12 мая 2026</p><a href="/product/test-1234567/">Чужой товар</a>
+Нельзя брать<div>Вам помог этот отзыв?</div>"""
+
+
+def fake(url):
+    if "search" in url:
+        if url == mp.search_url(mp.WB, SKU):
+            return f'<article><a href="{WB}"><img alt="{NAME}"></a></article>'
+        if url == mp.search_url(mp.OZ, SKU):
+            return f'<a href="/product/test-555555/">Другой</a><a href="/product/test-555555/">Другой</a><a href="{OFFER}?foo=2">{NAME}</a>'
+        return "<div>нет результатов</div>"
+    if url == WB:
+        return WB_PAGE
+    if url == OFFER:
+        return OZ_PAGE
+    if url == OFFER + "reviews/":
+        return REVIEWS
+    if url == OFFER + "questions/":
+        return QUESTIONS
+    if url.endswith("/feedbacks"):
+        return '<article data-nm-id="999999999"><span>999999999</span><time>2 июня 2026</time><div class="feedback__text">Нет инструкции</div></article>'
+    if url.endswith("/questions"):
+        return '<h1>Хепиклим форте 30 капсул</h1><li><span class="question__text">Когда доставка?</span></li>'
+    raise HTTPError("fake-secret", 403, "", {}, None)
+
+
+class MarketplaceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+
+    def test_ozon_prices_and_identity(self):
+        r = mp.parse_card(OZ_PAGE, mp.OZ, SKU, SPEC, OFFER, 2)
+        self.assertEqual([r[k] for k in ("Цена", "Цена по условию", "Условие", "Регион", "Вопросов", "Отзывов",
+                                           "Рейтинг", "Позиция")], [1459, 1415, "С банками", "Москва", 7, 319, 4.8, 2])
+        for page in [OZ_PAGE.replace("№30", "№60"), OZ_PAGE.replace("152369555", "2222222"),
+                     OZ_PAGE.replace(NAME, "Хепиклим форте 600 мг 30 капсул"), "<title>captcha</title>"]:
+            with self.assertRaises(ValueError):
+                mp.parse_card(page, mp.OZ, SKU, SPEC, OFFER, None)
+        page = OZ_PAGE.replace("В корзину", "Нет в наличии")
+        r = mp.parse_card(page, mp.OZ, SKU, SPEC, OFFER, 2)
+        self.assertIsNone(r["Цена"])
+        self.assertIsNone(r["Цена по условию"])
+
+    def test_wb_conditions_and_sku(self):
+        r = mp.parse_card(WB_PAGE, mp.WB, SKU, SPEC, WB, 1)
+        self.assertEqual((r["Цена"], r["Цена по условию"], r["Скидка"], r["Продавец"]), (1200,1100,0.2,"Магазин Б"))
+        self.assertEqual(r["Регион"], "Не подтверждён")
+        for sku, title in zip(list(mp.QUERIES)[1:], ["Тестостерон Инстиго для него, 30 капсул",
+                    "Instigo для неё, капсулы 675 мг, 30 штук", "Амула Про 30 саше по 5 г"]):
+            self.assertTrue(mp.matches(title, sku, CATALOG["products"][sku]))
+        self.assertFalse(mp.matches("Инстиго для него 30 капсул", "instigo-women-675-30", CATALOG["products"]["instigo-women-675-30"]))
+
+    def test_restricted_targets_and_parameters(self):
+        for url in [WB, OFFER, mp.search_url(mp.OZ, SKU), mp.extra_url(mp.WB, WB, "Вопросы")]:
+            with patch.object(agent, "build_opener") as opener:
+                opener.return_value.open.return_value = io.BytesIO(b"ok")
+                self.assertEqual(agent.zenrows_html(url, "test-secret"), "ok")
+                params = parse_qs(urlsplit(opener.return_value.open.call_args.args[0].full_url).query)
+                self.assertEqual(params["js_render"], ["true"])
+                self.assertEqual(params["url"], [url])
+        for url in ["https://www.ozon.ru.evil.org/product/123456/", OFFER + "?a=1", WB + "/../../", "https://127.0.0.1/"]:
+            with self.assertRaises(ValueError):
+                agent.zenrows_html(url, "test-secret")
+        with self.assertRaises(ValueError):
+            mp.validate_links({"Wildberries|" + SKU: ["https://example.org"]})
+
+    def test_limits_and_auth_failure(self):
+        calls = []
+        def fail(url):
+            calls.append(url)
+            raise HTTPError("private-secret", 401, "private-secret", {}, None)
+        for limit in [1, 25]:
+            calls.clear()
+            report = mp.collect(CATALOG, self.directory, fail, limit)
+            self.assertLessEqual(len(calls), min(limit,2))
+            self.assertEqual(len(calls),sum(row[4] for row in report[mp.LOG]))
+            self.assertNotIn("private-secret", str(report))
+            self.assertFalse(report[mp.MAIN])
+
+    def test_luna_question_class_and_cache(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        body = {"status":"completed","output":[{"type":"message","content":[{"type":"output_text",
+                "text":json.dumps({"items":[{"id":"0","labels":[{"code":"contents","quote":""}]}]})}]}]}
+        with patch.dict(os.environ, {"OPENAI_API_KEY":"test-secret"}), patch("research_ai.urlopen") as post:
+            post.return_value = io.BytesIO(json.dumps(body).encode())
+            ai = Luna(conn)
+            classified = ai.classify("question", {"q":"Состав? user@example.com"})
+            self.assertEqual(classified["q"][0]["code"], "contents")
+            self.assertNotIn("user@example.com", json.loads(post.call_args.args[0].data)["input"])
+            self.assertEqual(Luna(conn, disabled=True).classify("question", {"q":"Состав?"}), classified)
+            post.assert_called_once()
+
+    def test_e2e_report_and_filters(self):
+        for _ in range(2):
+            report = mp.collect(CATALOG, self.directory, fake)
+        self.assertEqual(len(report[mp.MAIN]), 2)
+        self.assertEqual(len(report[mp.HISTORY]), 4)
+        self.assertEqual(len(report[mp.TEXTS]), 4, report[mp.TEXTS])
+        self.assertNotIn("Чужой вопрос", str(report))
+        self.assertNotIn("Нельзя брать", str(report))
+        self.assertNotIn("test@example.com", str(report))
+        self.assertEqual(sorted(r[15] for r in report[mp.MAIN]), [1,2])
+        day = date.today()
+        overview, _ = agent.summarize(CATALOG, [], [], day)
+        path = self.directory / "prices_pilot.xlsx"
+        agent.write_report(path, CATALOG, [], [], overview, [], "", day, markets=report)
+        book = load_workbook(path)
+        frames = {}
+        for name in mp.HEADERS:
+            header, *rows = book[name].values
+            frames[name] = pd.DataFrame(rows, columns=header)
+        book.close()
+        payload = dashboard_summary.build_payload("test", [SKU], "Москва", frames)
+        self.assertIn("маркетплейсы", payload)
+        self.assertNotIn("Какой срок годности", payload)
+        self.assertNotIn("https:", payload)
+        with patch.dict(os.environ, {"PHARMA_DATA_DIR": str(self.directory), "ZENROWS_API_KEY": "test-key"}):
+            app = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=30).run()
+            self.assertFalse(app.exception, list(app.exception))
+            tab = next(t for t in app.tabs if t.label == "Маркетплейсы")
+            self.assertEqual(tab.metric[0].value, "2")
+            tab.multiselect[0].set_value(["Wildberries"]).run()
+            self.assertFalse(app.exception, list(app.exception))
+            tab = next(t for t in app.tabs if t.label == "Маркетплейсы")
+            self.assertEqual(tab.metric[0].value, "1")
+            tab.radio[0].set_value("Скидка").run()
+            self.assertFalse(app.exception, list(app.exception))
+
+    def test_controls_keep_credentials_separate(self):
+        def run(command, **kw):
+            Path(command[command.index("--output")+1]).write_bytes(b"ok")
+            return subprocess.CompletedProcess(command, 0)
+        with patch.dict(os.environ, {"ZENROWS_API_KEY": "test-key"}), patch("dashboard_collection.subprocess.run", side_effect=run) as fake_run:
+            dashboard_collection.run_collection(self.directory, markets=["Ozon"], market_limit=12, market_texts=False)
+            cmd = fake_run.call_args.args[0]
+            self.assertIn("--market-prices-only", cmd)
+            self.assertIn("--skip-pharmacy-zenrows", cmd)
+            self.assertNotIn("test-key", str(cmd))
+            self.assertEqual(fake_run.call_args.kwargs["env"]["ZENROWS_API_KEY"], "test-key")

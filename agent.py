@@ -26,6 +26,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 import uteka
+import marketplace as mp
 from product_utils import matches_name
 
 ROOT = Path(__file__).resolve().parent
@@ -174,13 +175,16 @@ def zenrows_html(url, key):
     target = urlsplit(url)
     allowed = ((target.netloc == "zdravcity.ru" and target.path.startswith("/p_")) or
                (target.netloc == "uteka.ru" and re.fullmatch(r"/product/[a-z0-9-]+-\d+/", target.path)))
-    if target.scheme != "https" or not allowed or target.query or target.fragment:
+    market = mp.allowed(url)
+    if not market and (target.scheme != "https" or not allowed or target.query or target.fragment):
         raise ValueError("URL вне разрешённых карточек")
-    params = urlencode({"url": url, "apikey": key, "mode": "auto", "proxy_country": "ru"})
+    options = ({"js_render": "true", "premium_proxy": "true", "wait": "2500"} if market else {"mode": "auto"})
+    params = urlencode({"url": url, "apikey": key, "proxy_country": "ru", **options})
     request = Request("https://api.zenrows.com/v1/?" + params, headers={"Accept": "text/html"})
-    with build_opener(NoRedirectHandler()).open(request, timeout=90) as response:
-        raw = response.read(6_000_001)
-    if len(raw) > 6_000_000:
+    size = 12_000_000 if market else 6_000_000
+    with build_opener(NoRedirectHandler()).open(request, timeout=60 if market else 90) as response:
+        raw = response.read(size + 1)
+    if len(raw) > size:
         raise ValueError("Слишком большой ответ")
     return raw.decode("utf-8")
 
@@ -569,7 +573,7 @@ def add_uteka(book, current, history):
         format_table(sheet, [30 if h in {"SKU", "Сеть"} else 23 if "МСК" in h else 17 for h in headers])
 
 
-def write_report(path, catalog, current, history, overview, changes, note, day, research=None, internet=None):
+def write_report(path, catalog, current, history, overview, changes, note, day, research=None, internet=None, markets=None):
     book = Workbook()
     sheet = book.active
     sheet.title = "Сводка"
@@ -623,6 +627,8 @@ def write_report(path, catalog, current, history, overview, changes, note, day, 
         from market_research import add_sheets
 
         add_sheets(book, research, format_table, MONEY_FORMAT)
+    if markets is not None:
+        mp.add_sheets(book, markets, format_table, MONEY_FORMAT)
     if internet is not None:
         from internet_monitor import add_excel_sheets
         add_excel_sheets(book, internet, format_table)
@@ -648,7 +654,16 @@ def main():
     parser.add_argument("--internet-config", type=Path, default=ROOT / "internet_config.json")
     parser.add_argument("--output", type=Path, help="Путь нового Excel-отчёта")
     parser.add_argument("--no-internet-search", action="store_true", help="Не вызывать поисковые API и Threads")
+    parser.add_argument("--marketplaces", nargs="+", choices=list(mp.ROOTS), help="Сбор через ZenRows")
+    parser.add_argument("--market-limit", type=int, default=32, choices=range(1, 49))
+    parser.add_argument("--market-prices-only", action="store_true", help="Не запрашивать отзывы и вопросы площадок")
+    parser.add_argument("--skip-pharmacy-zenrows", action="store_true")
     args = parser.parse_args()
+    market_key = os.getenv("ZENROWS_API_KEY", "").strip()
+    if args.marketplaces and not market_key:
+        parser.error("Для маркетплейсов нужен ZENROWS_API_KEY")
+    if args.skip_pharmacy_zenrows:
+        os.environ.pop("ZENROWS_API_KEY", None)
     catalog = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8"))
     now = datetime.now(MSK)
     day = now.date()
@@ -691,7 +706,15 @@ def main():
             write_snapshot(args.data_dir / "internet_snapshot.json", internet)
         except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
             print(f"Интернет-мониторинг не завершён: {exc}", file=sys.stderr)
-    write_report(output, catalog, current, history, overview, changes, note, day, research, internet)
+    markets = None
+    if args.marketplaces:
+        try:
+            markets = mp.collect(catalog, args.data_dir, lambda url: zenrows_html(url, market_key),
+                                 args.market_limit, args.no_ai, detailed=not (args.prices_only or args.market_prices_only),
+                                 sites=args.marketplaces)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            markets = {mp.LOG: [["", "", "Сбор", "Сбой маркетплейсов: " + type(exc).__name__, 0, ""]]}
+    write_report(output, catalog, current, history, overview, changes, note, day, research, internet, markets)
     print(f"Карточки: {len(direct) - errors}/{len(direct)}. Строк из CSV: {len(imports)}. Отчёт: {output}")
     return 2 if errors else 0
 

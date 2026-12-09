@@ -60,7 +60,8 @@ def partner_template(catalog):
     return output.getvalue().encode("utf-8-sig")
 
 
-def run_collection(data_dir, api_key='', use_api=False, include_internet=True, partner_feed=None, use_zenrows=False):
+def run_collection(data_dir, api_key='', use_api=False, include_internet=True, partner_feed=None, use_zenrows=False,
+                   markets=None, market_limit=32, market_texts=True):
     data_dir = Path(data_dir).resolve()
     with collection_guard(data_dir):
         stamp = datetime.now(timezone(timedelta(hours=3))).strftime('%Y-%m-%d_%H%M%S')
@@ -93,7 +94,15 @@ def run_collection(data_dir, api_key='', use_api=False, include_internet=True, p
                     json.dump(config, handle, ensure_ascii=False)
                 command.extend(['--internet-config', str(temporary)])
             environment = dict(os.environ)
-            if not use_zenrows:
+            if markets:
+                if not environment.get("ZENROWS_API_KEY", "").strip():
+                    raise ValueError("Для маркетплейсов добавьте ZENROWS_API_KEY в Secrets.")
+                command.extend(["--marketplaces", *markets, "--market-limit", str(market_limit)])
+                if not market_texts:
+                    command.append("--market-prices-only")
+                if not use_zenrows:
+                    command.append("--skip-pharmacy-zenrows")
+            elif not use_zenrows:
                 environment["ZENROWS_API_KEY"] = ""
             if api_key:
                 environment['OPENAI_API_KEY'] = api_key.strip()
@@ -116,4 +125,4 @@ def run_collection(data_dir, api_key='', use_api=False, include_internet=True, p
                     detail = detail.replace(value, '[скрыто]')
             logging.getLogger(__name__).error('Сбор завершился с кодом %s: %s', result.returncode, detail)
             raise ValueError('Сбор не создал новый отчёт. Проверьте доступность источников и журнал приложения Streamlit.')
-        return {'path': output, 'partial': result.returncode == 2}
+        return {'path': output, 'partial': result.returncode == 2, 'market_requested': bool(markets)}

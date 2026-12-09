@@ -1,0 +1,140 @@
+"""Controls and charts for the marketplace section of a selected XLSX snapshot."""
+import json
+import tempfile
+from pathlib import Path
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+import marketplace as mp
+
+
+def controls(available):
+    enabled = st.checkbox("Собирать Wildberries и Ozon", disabled=not available,
+                          help="Расходует кредиты ZenRows отдельно от аптек. Нужен ZENROWS_API_KEY в Secrets.")
+    if not enabled:
+        return {}
+    sites = st.multiselect("Площадки для сбора", [mp.WB, mp.OZ], default=[mp.WB, mp.OZ])
+    texts = st.checkbox("Отзывы и вопросы покупателей", value=True)
+    limit = st.number_input("Лимит запросов ZenRows для маркетплейсов", 1, 48, 32 if texts else 16)
+    st.caption("Лимит в вызовах API, стоимость каждого зависит от тарифа. Включите «Использовать подключённые API» "
+               "для разметки текстов в Luna. Настройки ссылок находятся на вкладке «Маркетплейсы».")
+    return dict(markets=sites, market_limit=int(limit), market_texts=texts)
+
+
+def edit_links(data_dir):
+    with st.expander("Карточки для мониторинга · добавить продавца или уточнить ссылку"):
+        st.caption("Первой проверяется указанная карточка. Поиск подбирает дополнительные предложения. "
+                   "Вставьте до трёх прямых ссылок на площадку для каждого товара, по одной в строке. "
+                   "Список общий для этого приложения и действует со следующего сбора.")
+        try:
+            values = mp.settings(data_dir)
+        except (ValueError, OSError):
+            values = mp.validate_links({})
+            st.warning("Не удалось прочитать список. Показаны начальные ссылки.")
+        with st.form("marketplace_urls"):
+            edited = {}
+            for sku, label in mp.QUERIES.items():
+                st.markdown("**" + label + " · №30**")
+                for col, site in zip(st.columns(2), mp.ROOTS):
+                    key = site + "|" + sku
+                    lines = col.text_area(site, value="\n".join(values[key]), key="links_" + key, height=76)
+                    edited[key] = [v.strip() for v in lines.splitlines() if v.strip()]
+            if st.form_submit_button("Сохранить ссылки"):
+                try:
+                    validated = mp.validate_links(edited)
+                    data_dir.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile("w", dir=data_dir, encoding="utf-8", delete=False) as out:
+                        json.dump(validated, out, ensure_ascii=False)
+                    Path(out.name).replace(data_dir / "marketplace_links.json")
+                    st.success("Ссылки сохранены. Запустите сбор в боковой панели.")
+                except ValueError as exc:
+                    st.error(str(exc))
+                except OSError:
+                    st.error("Не удалось записать список ссылок.")
+
+
+def render(data_dir, data, filters, table, chart):
+    st.subheader("Wildberries и Ozon")
+    st.caption("Хепиклим форте, Инстиго для него и для неё, Амула Про. Данные гостевой витрины. "
+               "Регион указан по странице. Фильтр города аптек здесь не применяется.")
+    edit_links(data_dir)
+    checks = data(mp.LOG)
+    if checks.empty:
+        st.info("В этом отчёте нет сбора маркетплейсов. В боковой панели включите «Собирать Wildberries и Ozon» "
+                "и нажмите «Собрать свежие данные». Понадобится ZENROWS_API_KEY.")
+        return
+    selected = st.multiselect("Площадки в отчёте", list(mp.ROOTS), default=list(mp.ROOTS))
+    def subset(name):
+        frame = filters(data(name), geo=False)
+        return frame[frame["Площадка"].isin(selected)].copy() if not frame.empty else frame
+    offers, history, texts = (subset(name) for name in (mp.MAIN, mp.HISTORY, mp.TEXTS))
+    total = int(pd.to_numeric(checks["Запросов"], errors="coerce").sum())
+    kpi = st.columns(4)
+    kpi[0].metric("Карточек в выборке", len(offers))
+    kpi[1].metric("Продавцов с названием", offers["Продавец"].nunique() if len(offers) else 0)
+    kpi[2].metric("Вопросов в базе", int(texts["Тип"].eq("Вопросы").sum()) if len(texts) else 0)
+    kpi[3].metric("Вызовов ZenRows за сбор", total)
+    if offers.empty:
+        st.warning("Нет подтверждённых предложений в текущей выборке. Проверьте ссылки и результаты запросов ниже.")
+    with st.expander("Результаты запросов и пропуски", expanded=offers.empty):
+        table(checks)
+    if not offers.empty:
+        st.subheader("Цены и продавцы")
+        st.caption("Скидка рассчитана от зачёркнутой до обычной цены. Позиция — номер среди уникальных карточек "
+                   "в загруженной части выдачи, включая рекламу. Пропуски означают, что значение не подтверждено.")
+        table(offers[["Товар", "Площадка", "Продавец", "Цена", "Цена по условию", "Условие", "Старая цена",
+                      "Скидка", "Наличие", "Регион", "Рейтинг", "Отзывов", "Вопросов", "Запрос", "Позиция",
+                      "Артикул", "Время МСК", "Карточка"]])
+        sellers = offers.dropna(subset=["Продавец"]).groupby(["Площадка", "Продавец", "Регион"], as_index=False).agg(
+            Карточек=("Артикул", "nunique"), Товаров=("SKU", "nunique"), **{"Макс. скидка": ("Скидка", "max")})
+        if not sellers.empty:
+            with st.expander("Сводка по продавцам"):
+                table(sellers)
+    if not history.empty:
+        st.subheader("Динамика")
+        indicator = st.radio("Показатель маркетплейсов", ["Цена", "Цена по условию", "Скидка", "Позиция"], horizontal=True)
+        history["Время МСК"] = pd.to_datetime(history["Время МСК"], errors="coerce")
+        history[indicator] = pd.to_numeric(history[indicator], errors="coerce")
+        trend = history.dropna(subset=["Время МСК", indicator]).copy()
+        if trend.empty:
+            st.caption("Нет замеров этого показателя.")
+        else:
+            fields = ["Площадка", "Продавец", "Артикул", "Регион"]
+            if indicator == "Цена по условию":
+                fields.append("Условие")
+            trend["Серия"] = trend[fields].fillna("—").astype(str).agg(" · ".join, axis=1)
+            fmt = ".1%" if indicator == "Скидка" else ".0f" if indicator == "Позиция" else ".2f"
+            with alt.data_transformers.enable("default", max_rows=None):
+                chart(alt.Chart(trend).mark_line(point=True).encode(
+                    x=alt.X("Время МСК:T", title="Дата сбора, МСК"),
+                    y=alt.Y(indicator + ":Q", axis=alt.Axis(format=fmt), scale=alt.Scale(zero=False, reverse=indicator == "Позиция")),
+                    color=alt.Color("Серия:N", title=None, legend=alt.Legend(orient="bottom", columns=1)),
+                    tooltip=["Товар", "Серия", alt.Tooltip("Время МСК:T", format="%d.%m.%Y %H:%M"),
+                             alt.Tooltip(indicator + ":Q", format=fmt)]))
+            if not trend["Серия"].duplicated().any():
+                st.caption("Для построения линии требуется ещё один сопоставимый замер.")
+    st.subheader("Вопросы и отзывы покупателей")
+    st.caption("Накопленные тексты из доступной части страниц. Счётчики площадок могут включать другие варианты товара. "
+               "В колонке «Первый сбор» указана дата обнаружения текста.")
+    if texts.empty:
+        st.info("Подтверждённых текстов пока нет. Проверьте, включён ли сбор отзывов и вопросов.")
+        return
+    kind = st.radio("Показать тексты", ["Вопросы", "Отзывы"], horizontal=True)
+    items = texts[texts["Тип"] == kind].copy()
+    query = st.text_input("Найти слово в вопросах и отзывах")
+    if query:
+        items = items[items["Текст"].str.contains(query, case=False, regex=False, na=False)]
+    tags = items.dropna(subset=["Темы"]).copy()
+    if not tags.empty:
+        tags["Тема"] = tags["Темы"].str.split(", ")
+        totals = tags.explode("Тема").groupby(["Тема", "Площадка"]).size().rename("Текстов").reset_index()
+        chart(alt.Chart(totals).mark_bar().encode(
+            x=alt.X("Текстов:Q", axis=alt.Axis(tickMinStep=1)), y=alt.Y("Тема:N", sort="-x", axis=alt.Axis(labelLimit=260)),
+            color="Площадка:N", tooltip=["Тема", "Площадка", "Текстов"]), height=max(140, 38*totals["Тема"].nunique()))
+        if kind == "Вопросы":
+            st.caption("Для рекомендаций по карточкам и FAQ сформируйте ИИ-сводку. Медицинские вопросы требуют проверки специалистом.")
+    elif not items.empty:
+        st.info("Для анализа тем включите API ИИ при сборе и укажите ключ OpenAI.")
+    table(items[["Товар", "Площадка", "Дата", "Текст", "Темы", "Артикул", "Первый сбор", "Источник"]], row_height=90)

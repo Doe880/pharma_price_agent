@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import BadZipFile
 
+import marketplace_dashboard
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -103,7 +104,7 @@ def table(frame, message="Данных для выбранных фильтро�
         "link": ("Источник", "Источник 1", "Источник 2", "Источник A", "Источник Б", "Карточка", "Выдача"),
         "rate": ("Доля", "Доля топ‑10", "Скидка", "Макс. скидка"),
         "money": ("Цена за уп.", "Цена за шт.", "Цена", "Зачёркнутая цена", "Цена вчера", "Цена сейчас",
-                  "Цена от", "Средняя цена", "Изменение цены от"),
+                  "Цена от", "Средняя цена", "Изменение цены от", "Цена по условию", "Старая цена"),
         "points": ("Изменение, п.п.", "Изменение, %"),
     }
     frame = frame.copy()
@@ -122,6 +123,8 @@ def table(frame, message="Данных для выбранных фильтро�
     for column in groups["points"]:
         if column in frame:
             config[column] = st.column_config.NumberColumn(column, format="%.1f")
+    if "Текст" in frame:
+        config["Текст"] = st.column_config.TextColumn("Текст", width="large")
     if "Текст отзыва" in frame:
         config["Текст отзыва"] = st.column_config.TextColumn("Текст отзыва", width="large")
     st.dataframe(frame, hide_index=True, width="stretch", column_config=config, row_height=row_height)
@@ -187,6 +190,7 @@ with st.sidebar:
                              disabled=not zenrows_available,
                              help="Добавьте ZENROWS_API_KEY в Streamlit Secrets. После отказа сайта "
                                   "до 5 запросов на площадку за сбор с расходом кредитов ZenRows.")
+    market_options = marketplace_dashboard.controls(zenrows_available)
     with st.expander("Выгрузка Здравсити"):
         st.caption("Сначала проверяем сайт. Для недоступных карточек можно загрузить публичные цены и наличие "
                    "по Москве из согласованной выгрузки за сегодня. Отзывы и фотографии требуют доступа к карточке.")
@@ -197,10 +201,12 @@ with st.sidebar:
     st.caption("Сбор выполняется для всего каталога и может занять несколько минут.")
     if st.button("Собрать свежие данные", type="primary"):
         try:
+            if market_options and not market_options["markets"]:
+                raise ValueError("Выберите хотя бы один маркетплейс.")
             with st.spinner("Собираю цены, отзывы, промо и материалы…"):
                 collected = run_collection(DATA_DIR, api_key=api_key, use_api=use_api,
                                            include_internet=include_internet, use_zenrows=use_zenrows,
-                                           partner_feed=feed.getvalue() if feed is not None else None)
+                                           partner_feed=feed.getvalue() if feed is not None else None, **market_options)
             st.session_state["pending_report"] = collected["path"]
             st.session_state["collection_result"] = collected
             st.rerun()
@@ -209,6 +215,8 @@ with st.sidebar:
 
 collection_result = st.session_state.pop("collection_result", None)
 if collection_result:
+    if collection_result.get("market_requested"):
+        st.caption("Проверки Wildberries и Ozon см. на вкладке «Маркетплейсы».")
     if collection_result["partial"]:
         st.warning("Новый отчёт готов. Часть аптечных карточек не загрузилась — см. таблицу «Все проверки и ссылки» на вкладке «Цены».")
     else:
@@ -252,8 +260,8 @@ if not selected_skus:
     st.info("Выберите хотя бы один товар в боковой панели.")
     st.stop()
 
-summary_tab, price_tab, coverage_tab, review_tab, audit_tab, promo_tab, internet_tab = st.tabs(
-    ["ИИ-сводка", "Цены", "Аптечное покрытие", "Отзывы", "Аудит карточек", "Промо", "Интернет"]
+summary_tab, price_tab, market_tab, coverage_tab, review_tab, audit_tab, promo_tab, internet_tab = st.tabs(
+    ["ИИ-сводка", "Цены", "Маркетплейсы", "Аптечное покрытие", "Отзывы", "Аудит карточек", "Промо", "Интернет"]
 )
 
 with summary_tab:
@@ -262,7 +270,7 @@ with summary_tab:
                "Готовая сводка сохраняется для этой выборки.")
     scoped = {name: filters(frame, geo=name not in {"Отзывы по темам", "Аудит карточек"})
               for name, frame in frames.items()
-              if name in {"Проверки", "Аптечное покрытие", "Отзывы по темам", "Видимость", "Аудит карточек",
+              if name in {"Проверки", "Маркетплейсы", "Отзывы и вопросы МП", "Аптечное покрытие", "Отзывы по темам", "Видимость", "Аудит карточек",
                           "Календарь промо", "Частота промо"}}
     selected_brands = brand_mentions(" ".join(PRODUCTS[sku]["brand"] for sku in selected_skus),
                                      load_internet_config()["all_brands"])
@@ -391,6 +399,9 @@ with price_tab:
         st.caption("История появляется после первого успешного сбора.")
     with st.expander("Все проверки и ссылки"):
         table(current)
+
+with market_tab:
+    marketplace_dashboard.render(DATA_DIR, data, filters, table, chart)
 
 with coverage_tab:
     st.subheader("Наличие в аптеках по данным Ютеки")
