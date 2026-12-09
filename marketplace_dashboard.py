@@ -1,5 +1,6 @@
 """Controls and charts for the marketplace section of a selected XLSX snapshot."""
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -55,10 +56,50 @@ def edit_links(data_dir):
                     st.error("Не удалось записать список ссылок.")
 
 
+def quick_check(data_dir, table):
+    with st.expander("Проверить один товар · цена и отзывы"):
+        st.caption("Проверка без запуска аптек и ИИ. Использует первую сохранённую ссылку или поиск. "
+                   "До 4 вызовов ZenRows по прямой ссылке, до 6 с поиском. Данные пробы не изменяют историю и Excel.")
+        left, right = st.columns(2)
+        site = left.selectbox("Площадка для проверки", list(mp.ROOTS), key="mp_probe_site")
+        sku = right.selectbox("Товар для проверки", list(mp.QUERIES), format_func=mp.QUERIES.__getitem__,
+                              key="mp_probe_sku")
+        key = os.getenv("ZENROWS_API_KEY", "").strip()
+        if st.button("Проверить цену и отзывы", disabled=not key):
+            from agent import ROOT, fetch_html, zenrows_html
+            from dashboard_collection import collection_guard
+            st.session_state.pop("mp_probe", None)
+            try:
+                with collection_guard(data_dir), st.spinner("Проверяю карточку и страницу отзывов…"):
+                    catalog = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8"))
+                    result = mp.collect(catalog, data_dir, lambda url: zenrows_html(url, key),
+                                        limit=6, sites=(site,), probe=(sku, site),
+                                        fallback=lambda url: zenrows_html(url, key, render=True), direct=fetch_html)
+                    st.session_state["mp_probe"] = (site, sku, result)
+            except (OSError, ValueError, KeyError) as exc:
+                st.error(str(exc) if isinstance(exc, ValueError) else "Не удалось запустить проверку.")
+        saved = st.session_state.get("mp_probe")
+        if saved and saved[:2] == (site, sku):
+            result = saved[2]
+            offers = pd.DataFrame(result[mp.MAIN], columns=mp.HEADERS[mp.MAIN])
+            texts = pd.DataFrame(result[mp.TEXTS], columns=mp.HEADERS[mp.TEXTS])
+            log = pd.DataFrame(result[mp.LOG], columns=mp.HEADERS[mp.LOG])
+            prices = offers[["Цена", "Цена по условию"]].notna().any(axis=1).sum()
+            reviews = texts["Тип"].eq("Отзывы").sum()
+            st.write(f"Карточек с ценой — {prices}. Текстов отзывов — {reviews}. Вызовов ZenRows — {int(log['Запросов'].sum())}.")
+            if not offers.empty:
+                table(offers[["Площадка", "Артикул", "Цена", "Цена по условию", "Условие", "Наличие", "Карточка"]])
+            if not texts.empty:
+                table(texts[["Тип", "Дата", "Текст", "Источник"]], row_height=80)
+            table(log[["Этап", "Результат", "Запросов", "Источник"]])
+            st.caption("Ниже — выбранный Excel-отчёт. Чтобы обновить его, нажмите «Собрать свежие данные».")
+
+
 def render(data_dir, data, filters, table, chart):
     st.subheader("Wildberries и Ozon")
     st.caption("Хепиклим форте, Инстиго для него и для неё, Амула Про. Данные гостевой витрины. "
                "Регион указан по странице. Фильтр города аптек здесь не применяется.")
+    quick_check(data_dir, table)
     edit_links(data_dir)
     checks = data(mp.LOG)
     if checks.empty:
@@ -71,13 +112,23 @@ def render(data_dir, data, filters, table, chart):
         return frame[frame["Площадка"].isin(selected)].copy() if not frame.empty else frame
     offers, history, texts = (subset(name) for name in (mp.MAIN, mp.HISTORY, mp.TEXTS))
     total = int(pd.to_numeric(checks["Запросов"], errors="coerce").sum())
-    kpi = st.columns(4)
+    kpi = st.columns(5)
     kpi[0].metric("Карточек в выборке", len(offers))
     kpi[1].metric("Продавцов с названием", offers["Продавец"].nunique() if len(offers) else 0)
     kpi[2].metric("Вопросов в базе", int(texts["Тип"].eq("Вопросы").sum()) if len(texts) else 0)
-    kpi[3].metric("Вызовов ZenRows за сбор", total)
-    if offers.empty:
+    kpi[3].metric("Отзывов в базе", int(texts["Тип"].eq("Отзывы").sum()) if len(texts) else 0)
+    kpi[4].metric("Вызовов ZenRows за сбор", total)
+    scoped_checks = subset(mp.LOG)
+    failed = scoped_checks["Результат"].fillna("").str.contains("HTTP 422", regex=False)
+    if offers.empty and failed.any():
+        st.warning("ZenRows вернул HTTP 422. Текущие цены не подтверждены. Это не означает, что товара нет. "
+                   "Откройте «Проверить один товар · цена и отзывы» выше. Результаты отдельных попыток приведены ниже.")
+    elif offers.empty:
         st.warning("Нет подтверждённых предложений в текущей выборке. Проверьте ссылки и результаты запросов ниже.")
+    elif not offers[["Цена", "Цена по условию"]].notna().any().any():
+        st.info("В выбранных карточках нет подтверждённых цен. Проверьте наличие и результаты запросов.")
+    if not texts.empty:
+        st.caption("Отзывы и вопросы в базе включают предыдущие сборы. Дата первого сбора указана в таблице текстов.")
     with st.expander("Результаты запросов и пропуски", expanded=offers.empty):
         table(checks)
     if not offers.empty:

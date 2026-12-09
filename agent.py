@@ -171,18 +171,18 @@ class NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-def zenrows_html(url, key):
+def zenrows_html(url, key, *, render=False):
     target = urlsplit(url)
     allowed = ((target.netloc == "zdravcity.ru" and target.path.startswith("/p_")) or
                (target.netloc == "uteka.ru" and re.fullmatch(r"/product/[a-z0-9-]+-\d+/", target.path)))
     market = mp.allowed(url)
     if not market and (target.scheme != "https" or not allowed or target.query or target.fragment):
         raise ValueError("URL вне разрешённых карточек")
-    options = ({"js_render": "true", "premium_proxy": "true", "wait": "2500"} if market else {"mode": "auto"})
+    options = {"js_render": "true", "premium_proxy": "true"} if market and render else {"mode": "auto"}
     params = urlencode({"url": url, "apikey": key, "proxy_country": "ru", **options})
     request = Request("https://api.zenrows.com/v1/?" + params, headers={"Accept": "text/html"})
     size = 12_000_000 if market else 6_000_000
-    with build_opener(NoRedirectHandler()).open(request, timeout=60 if market else 90) as response:
+    with build_opener(NoRedirectHandler()).open(request, timeout=100 if market else 90) as response:
         raw = response.read(size + 1)
     if len(raw) > size:
         raise ValueError("Слишком большой ответ")
@@ -711,7 +711,8 @@ def main():
         try:
             markets = mp.collect(catalog, args.data_dir, lambda url: zenrows_html(url, market_key),
                                  args.market_limit, args.no_ai, detailed=not (args.prices_only or args.market_prices_only),
-                                 sites=args.marketplaces)
+                                 sites=args.marketplaces, fallback=lambda url: zenrows_html(url, market_key, render=True),
+                                 direct=fetch_html)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             markets = {mp.LOG: [["", "", "Сбор", "Сбой маркетплейсов: " + type(exc).__name__, 0, ""]]}
     write_report(output, catalog, current, history, overview, changes, note, day, research, internet, markets)

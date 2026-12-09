@@ -368,7 +368,71 @@ def feedback(raw, site, sku, spec, url, kind):
     return records
 
 
-def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, sites=(WB, OZ)):
+def zenrows_error(exc):
+    """Report only recognised provider codes. Error detail and request URLs can contain secrets."""
+    try:
+        try:
+            body = json.loads(exc.read(16384))
+        except (OSError, ValueError, TypeError, RecursionError):
+            body = {}
+    finally:
+        exc.close()
+    if not isinstance(body, dict):
+        body = {}
+    nested = body.get("error")
+    code = str(body.get("code") or (nested.get("code") if isinstance(nested, dict) else "") or "")
+    codes = {
+        "RESP001": "не удалось получить страницу", "RESP002": "страница не найдена",
+        "RESP005": "превышен размер ответа", "RESP006": "требуется проверка доступа",
+        "RESP007": "домен не найден", "RESP008": "ошибка на стороне сайта",
+        "REQS001": "домен запрещён провайдером", "REQS002": "не выполнены требования сайта",
+        "REQS004": "несовместимые параметры", "AUTH004": "лимит тарифа",
+        "AUTH006": "лимит одновременных запросов", "AUTH008": "лимит частоты запросов",
+        "blocked_document": "получена страница проверки", "no_data_extracted": "нет извлечённых данных",
+        "domain_not_allowed": "домен недоступен", "invalid_parameter": "проверьте параметры",
+    }
+    message = f"ZenRows HTTP {exc.code}"
+    if code in codes:
+        message += f" · {code} · {codes[code]}"
+    elif re.fullmatch(r"(?:AUTH|REQS|RESP)\d{3}", code):
+        message += " · " + code
+    else:
+        why = {401: "проверьте ключ", 402: "проверьте баланс", 422: "нет содержимого, уточняющий код не получен",
+               429: "лимит запросов"}.get(exc.code)
+        if why:
+            message += " · " + why
+    stop = "all" if exc.code in (401, 402, 429) else "site" if code in ("REQS001", "domain_not_allowed") else ""
+    retry = not stop and ((exc.code == 422 and code in ("", "RESP001", "blocked_document")) or
+                          (exc.code == 400 and code in ("REQS002", "REQS004")))
+    return message, stop, retry
+
+
+def confirms_feedback_page(raw, site, sku, spec, url):
+    """When the main card failed, the feedback page must independently prove the SKU and ID."""
+    doc = document(raw)
+    code = url_card(site, url)[1]
+    verify(doc, site, code)
+    for obj in structured(doc):
+        if obj.get("@type") == "Product" and str(obj.get("sku")) == code and matches(obj.get("name", ""), sku, spec):
+            return True
+    title = first(doc, "//h1") + " " + first(doc, "//title")
+    if not matches(title, sku, spec):
+        return False
+    if doc.xpath('//link[@rel="canonical"]/@href | //meta[@property="og:url"]/@content'):
+        return True
+    if re.search(r"Артикул(?: товара)?\s*:?\s*" + code + r"\b", clean(doc), re.I):
+        return True
+    for link in doc.xpath('//a[@href]'):
+        try:
+            if url_card(site, urljoin(ROOTS[site], link.get("href")))[1] == code and matches(clean(link), sku, spec):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, sites=(WB, OZ),
+            fallback=None, direct=None, probe=None):
     links = settings(data_dir)
     if not 1 <= limit <= 48 or not sites or not set(sites) <= set(ROOTS):
         raise ValueError("Проверьте площадки и лимит 1–48 запросов")
@@ -377,51 +441,145 @@ def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, si
     logs, cards, samples = report[LOG], [], {}
     left = limit
     stop = ""
-    def request(url):
+    blocked, preferred = {}, {}
+    inaccessible = set()
+
+    def request(url, loader, paid):
         try:
             if not allowed(url):
-                return None, "Недопустимый адрес", False
-            return fetch(url), "", False
+                return None, "Недопустимый адрес", "", False
+            return loader(url), "", "", False
         except HTTPError as exc:
+            if paid:
+                return None, *zenrows_error(exc)
             exc.close()
-            return None, "ZenRows HTTP " + str(exc.code), exc.code in (401, 402, 429)
+            return None, f"Сайт HTTP {exc.code}", "", False
+        except (TimeoutError, OSError):
+            return None, "Ошибка сети или тайм-аут", "", paid
         except Exception:
-            return None, "Не удалось загрузить страницу", False
+            return None, "Не удалось загрузить страницу", "", False
 
     def phase(tasks, consume):
         nonlocal left, stop
+        modes = {"Авто": fetch, "JS": fallback, "Сайт": direct}
         with ThreadPoolExecutor(max_workers=2) as pool:
             for index in range(0, len(tasks), 2):
-                batch = tasks[index:index+2]
-                if time.monotonic() - started > 300:
-                    stop = "Истекло время сбора маркетплейсов"
-                pending = []
-                for item in batch:
-                    sku, site, stage, target = item[:4]
-                    if stop or not left:
-                        logs.append([sku, site, stage, stop or "Лимит запросов исчерпан", 0, target])
-                        continue
-                    left -= 1
-                    pending.append((item, pool.submit(request, target)))
-                for item, future in pending:
-                    raw, message, halt = future.result()
-                    if halt:
-                        stop = message + " · дальнейшие запросы остановлены"
-                    if raw is not None:
-                        try:
-                            message = consume(item, raw)
-                        except (ValueError, KeyError, TypeError, IndexError, AttributeError, etree.Error, RecursionError):
-                            message = "Не удалось подтвердить содержимое страницы"
-                    logs.append([*item[:3], message or BLOCK, 1, item[3]])
+                todo = [(t, preferred.get(t[1], "Авто")) for t in tasks[index:index+2]]
+                for attempt in range(3):
+                    if not todo:
+                        break
+                    if time.monotonic() - started > 300:
+                        stop = "Истекло время сбора маркетплейсов"
+                    pending = []
+                    for item, mode in todo:
+                        sku, site, stage, target = item[:4]
+                        paid = mode != "Сайт"
+                        why = stop or blocked.get(site) or ("Лимит запросов исчерпан" if paid and not left else "")
+                        if why:
+                            logs.append([sku, site, stage, why, 0, target])
+                            continue
+                        left -= int(paid)
+                        pending.append((item, mode, pool.submit(request, target, modes[mode], paid)))
+                    todo = []
+                    for item, mode, future in pending:
+                        sku, site, stage, target = item[:4]
+                        raw, message, halt, retry = future.result()
+                        if halt == "all":
+                            stop = message + " · дальнейшие запросы остановлены"
+                        elif halt == "site":
+                            blocked[site] = message
+                        if raw is not None:
+                            try:
+                                message = consume(item, raw)
+                            except (ValueError, KeyError, TypeError, IndexError, AttributeError, etree.Error, RecursionError):
+                                message = "Не удалось подтвердить содержимое страницы"
+                            retry = message in (BLOCK, "Выдача не распознана", "Цены и статус не распознаны",
+                                                "Не удалось подтвердить содержимое страницы",
+                                                "Нет доступных текстов с подтверждённым товаром",
+                                                "Карточка подтверждена, цена не распознана")
+                            if not retry and attempt == 1 and mode == "JS" and message.startswith(("Получено", "Текстов:", "Просмотрено:")):
+                                preferred[site] = mode
+                        logs.append([sku, site, stage, mode + " · " + (message or BLOCK), int(mode != "Сайт"), target])
+                        if retry and not halt:
+                            if stage == "Карточка":
+                                inaccessible.add(target)
+                            if attempt == 0 and fallback and left:
+                                todo.append((item, "JS" if mode == "Авто" else "Авто"))
+                            elif direct and mode != "Сайт":
+                                todo.append((item, "Сайт"))
 
     pairs = [(sku, site) for sku in QUERIES for site in sites]
-    found = {}
+    if probe:
+        if probe not in pairs:
+            raise ValueError("Неизвестный товар или площадка")
+        pairs = [probe]
+    found, checked, confirmed = {}, set(), {}
+
     def search_result(task, raw):
         sku, site = task[:2]
         results, depth = discover(raw, site, sku, catalog["products"][sku])
         found[sku, site] = results
+        for _, code, pos in results:
+            if (site, code, sku) in confirmed:
+                confirmed[site, code, sku]["Позиция"] = pos
         return f"Просмотрено: {depth}. Совпадений: {len(results)}" if depth else "Выдача не распознана"
-    phase([(k, s, "Поиск", search_url(s, k)) for k, s in pairs], search_result)
+
+    def card_result(task, raw):
+        sku, site, _, url, pos = task
+        spec = catalog["products"][sku]
+        try:
+            record = parse_card(raw, site, sku, spec, url, pos)
+        except ValueError as exc:
+            return str(exc) if str(exc) in {BLOCK, "Не подтверждены название, форма или упаковка №30",
+                      "Неверный артикул", "Не подтверждён артикул", "Страница другого артикула",
+                      "Цены и статус не распознаны"} else "Не удалось проверить карточку"
+        key = site, record["Артикул"], sku
+        confirmed[key] = record
+        if detailed:
+            for kind in ("Отзывы", "Вопросы"):
+                try:
+                    embedded = feedback(raw, site, sku, spec, url, kind)
+                except (ValueError, TypeError, etree.Error):
+                    continue
+                for row in embedded.values():
+                    row[-1] = url
+                samples.update(embedded)
+        if not record["Цена"] and not record["Цена по условию"] and record["Наличие"] != "Нет в наличии":
+            return "Карточка подтверждена, цена не распознана"
+        return "Получено"
+
+    def text_result(task, raw):
+        sku, site, kind, _, url = task
+        spec = catalog["products"][sku]
+        code = url_card(site, url)[1]
+        if (site, code, sku) not in confirmed and not confirms_feedback_page(raw, site, sku, spec, url):
+            return "Не подтверждены товар и артикул на странице отзывов"
+        rows = feedback(raw, site, sku, spec, url, kind)
+        samples.update(rows)
+        return f"Текстов: {len(rows)}" if rows else "Нет доступных текстов с подтверждённым товаром"
+
+    def collect_cards(tasks):
+        checked.update((site, url_card(site, url)[1], sku) for sku, site, _, url, _ in tasks)
+        phase(tasks, card_result)
+        if not detailed:
+            return
+        text_tasks = []
+        for kind in (("Отзывы",) if probe else ("Отзывы", "Вопросы")):
+            for sku, site, _, url, _ in tasks:
+                code = url_card(site, url)[1]
+                row = confirmed.get((site, code, sku))
+                if row is None and (kind != "Отзывы" or url not in inaccessible):
+                    continue
+                if row and row["Отзывов" if kind == "Отзывы" else "Вопросов"] == 0:
+                    continue
+                text_tasks.append((sku, site, kind, extra_url(site, url, kind), url))
+        phase(text_tasks, text_result)
+
+    # Start with known URLs, so search failures cannot consume the whole budget.
+    pinned = [(k, s, "Карточка", links[s + "|" + k][0], None) for k, s in pairs if links[s + "|" + k]]
+    collect_cards(pinned)
+    if not (probe and pinned):
+        phase([(k, s, "Поиск", search_url(s, k)) for k, s in pairs], search_result)
     queues = []
     for sku, site in pairs:
         matches_found = found.get((sku, site), [])
@@ -433,33 +591,16 @@ def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, si
             urls.setdefault(code, u)
         if not urls:
             logs.append([sku, site, "Карточка", "Нет подходящей ссылки. Укажите её в настройках.", 0, search_url(site, sku)])
-        queues.append([(sku, site, "Карточка", url, positions.get(code)) for code, url in urls.items()])
-    def card_result(task, raw):
-        sku, site, _, url, pos = task
-        try:
-            record = parse_card(raw, site, sku, catalog["products"][sku], url, pos)
-        except ValueError as exc:
-            return str(exc) if str(exc) in {BLOCK, "Не подтверждены название, форма или упаковка №30",
-                      "Неверный артикул", "Не подтверждён артикул", "Страница другого артикула",
-                      "Цены и статус не распознаны"} else "Не удалось проверить карточку"
-        cards.append(record)
-        if not record["Цена"] and not record["Цена по условию"] and record["Наличие"] != "Нет в наличии":
-            return "Карточка подтверждена, цена не распознана"
-        return "Получено"
-    def text_result(task, raw):
-        sku, site, kind, _, url = task
-        rows = feedback(raw, site, sku, catalog["products"][sku], url, kind)
-        samples.update(rows)
-        return f"Текстов: {len(rows)}" if rows else "Нет доступных текстов с подтверждённым товаром"
-    for i in range(3):
-        start = len(cards)
-        phase([q[i] for q in queues if len(q) > i], card_result)
-        if detailed:
-            tasks = [(r["SKU"], r["Площадка"], kind, extra_url(r["Площадка"], r["Карточка"], kind), r["Карточка"])
-                     for kind in ("Вопросы", "Отзывы") for r in cards[start:]
-                     if r["Вопросов" if kind == "Вопросы" else "Отзывов"] != 0]
-            phase(tasks, text_result)
+        queues.append([(sku, site, "Карточка", url, positions.get(code)) for code, url in urls.items()
+                       if (site, code, sku) not in checked])
+    if not (probe and pinned):
+        for i in range(1 if probe else 3):
+            collect_cards([q[i] for q in queues if len(q) > i])
+    cards = list(confirmed.values())
     report[MAIN] = [[row[col] for col in HEADERS[MAIN]] for row in cards]
+    if probe:
+        report[TEXTS] = list(samples.values())
+        return report
     with closing(sqlite3.connect(Path(data_dir) / "marketplaces.sqlite3")) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS offers (id INTEGER PRIMARY KEY, payload TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS opinions (id TEXT PRIMARY KEY, payload TEXT)")

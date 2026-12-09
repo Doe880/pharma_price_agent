@@ -103,7 +103,10 @@ class MarketplaceTests(unittest.TestCase):
                 opener.return_value.open.return_value = io.BytesIO(b"ok")
                 self.assertEqual(agent.zenrows_html(url, "test-secret"), "ok")
                 params = parse_qs(urlsplit(opener.return_value.open.call_args.args[0].full_url).query)
-                self.assertEqual(params["js_render"], ["true"])
+                self.assertEqual(params["mode"], ["auto"])
+                self.assertNotIn("wait", params)
+                self.assertNotIn("js_render", params)
+                self.assertNotIn("premium_proxy", params)
                 self.assertEqual(params["url"], [url])
         for url in ["https://www.ozon.ru.evil.org/product/123456/", OFFER + "?a=1", WB + "/../../", "https://127.0.0.1/"]:
             with self.assertRaises(ValueError):
@@ -123,6 +126,92 @@ class MarketplaceTests(unittest.TestCase):
             self.assertEqual(len(calls),sum(row[4] for row in report[mp.LOG]))
             self.assertNotIn("private-secret", str(report))
             self.assertFalse(report[mp.MAIN])
+
+    @staticmethod
+    def denied(url):
+        data = {"code": "RESP001", "detail": "url=https://api.zenrows.com/?apikey=secret-value"}
+        raise HTTPError("secret-value", 422, "secret-value", {}, io.BytesIO(json.dumps(data).encode()))
+
+    def test_auto_then_explicit_render_recovery_and_budget(self):
+        for limit in [1, 4]:
+            report = mp.collect(CATALOG, self.directory, self.denied, limit=limit, sites=(mp.OZ,),
+                                probe=(SKU, mp.OZ), fallback=fake)
+            self.assertNotIn("secret-value", str(report))
+            self.assertIn("RESP001", str(report[mp.LOG]))
+            count = sum(row[4] for row in report[mp.LOG])
+            self.assertLessEqual(count, limit)
+            if limit == 1:
+                self.assertEqual(report[mp.MAIN], [])
+            else:
+                self.assertEqual(report[mp.MAIN][0][5], 1459)
+                self.assertEqual(len(report[mp.TEXTS]), 1)
+                self.assertEqual(count, 3)
+        self.assertFalse((self.directory / "marketplaces.sqlite3").exists())
+        with patch.object(agent, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(b"ok")
+            agent.zenrows_html(OFFER, "secret", render=True)
+            params = parse_qs(urlsplit(opener.return_value.open.call_args.args[0].full_url).query)
+            self.assertNotIn("mode", params)
+            self.assertNotIn("wait", params)
+            self.assertEqual(params["js_render"], ["true"])
+            self.assertEqual(params["premium_proxy"], ["true"])
+
+    def test_independent_reviews_when_price_is_unavailable(self):
+        for title, expected in [(NAME, 1), (NAME.replace("30", "60"), 0)]:
+            def pages(url):
+                if url == OFFER + "reviews/":
+                    return "<h1>Отзывы " + title + "</h1>" + REVIEWS
+                return self.denied(url)
+            report = mp.collect(CATALOG, self.directory, pages, limit=4, sites=(mp.OZ,),
+                                probe=(SKU, mp.OZ), fallback=pages)
+            self.assertEqual(len(report[mp.TEXTS]), expected)
+            self.assertFalse(report[mp.MAIN])
+            self.assertIn("Отзывы", str(report[mp.LOG]))
+
+    def test_public_page_after_422_and_embedded_review(self):
+        def public(url):
+            if url == OFFER:
+                return OZ_PAGE + REVIEWS
+            return self.denied(url)
+        report = mp.collect(CATALOG, self.directory, self.denied, limit=4, sites=(mp.OZ,),
+                            probe=(SKU, mp.OZ), fallback=self.denied, direct=public)
+        self.assertEqual(len(report[mp.MAIN]), 1)
+        self.assertEqual(len(report[mp.TEXTS]), 1)
+        self.assertEqual(report[mp.TEXTS][0][-1], OFFER)
+        self.assertEqual(sum(r[4] for r in report[mp.LOG]), 4)
+        self.assertNotIn("secret-value", str(report))
+
+    def test_persistent_422_and_forbidden_domain(self):
+        def blocked(url):
+            raise HTTPError("secret", 400, "", {}, io.BytesIO(b'{"code":"REQS001"}'))
+        with patch("marketplace.time.monotonic", return_value=0):
+            report = mp.collect(CATALOG, self.directory, self.denied, limit=13,
+                                fallback=self.denied, direct=self.denied)
+        self.assertLessEqual(sum(row[4] for row in report[mp.LOG]), 13)
+        self.assertFalse(report[mp.MAIN] or report[mp.TEXTS])
+        self.assertIn("RESP001", str(report[mp.LOG]))
+        with patch("agent.fetch_html") as direct, patch("agent.zenrows_html") as retry:
+            mp.collect(CATALOG, self.directory, blocked, sites=(mp.OZ,), probe=(SKU, mp.OZ),
+                       fallback=retry, direct=direct)
+            direct.assert_not_called()
+            retry.assert_not_called()
+
+    def test_quick_check_in_streamlit(self):
+        def provider(url, key, *, render=False):
+            if not render:
+                return self.denied(url)
+            return fake(url)
+        with patch.dict(os.environ, {"PHARMA_DATA_DIR": str(self.directory), "ZENROWS_API_KEY": "test-key"}), \
+                patch.object(agent, "zenrows_html", side_effect=provider) as send, patch.object(agent, "fetch_html") as direct:
+            app = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=30).run()
+            next(b for b in app.button if b.label == "Проверить цену и отзывы").click().run()
+            self.assertFalse(app.exception, list(app.exception))
+            self.assertTrue(any("Текстов отзывов — 1" in m.value for m in app.markdown))
+            self.assertEqual(send.call_count, 3)
+            app.run()
+            self.assertEqual(send.call_count, 3)
+            self.assertFalse(list(self.directory.glob("prices_*")))
+            direct.assert_not_called()
 
     def test_luna_question_class_and_cache(self):
         conn = sqlite3.connect(":memory:")
