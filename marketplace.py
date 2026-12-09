@@ -132,7 +132,11 @@ def matches(title, sku, spec, *, search=False):
         return False
     if re.search(r"\b(?:набор|комплект)\b|(?:[2-9]\s*[хx×]\s*30|30\s*[хx×]\s*[2-9])\b", name):
         return False
-    if re.search(r"\d\s*(?:мг|г|мкг)\b", name) and not has_amount(name, spec["dose"]):
+    # Ozon lists soy isoflavone content separately from capsule weight.
+    weight = name
+    if sku == "hepiklim-forte-645-30":
+        weight = re.sub(r"\bизофлавоны сои\s*[:–—-]?\s*80\s*мг\b", "", name)
+    if re.search(r"\d\s*(?:мг|г|мкг)\b", weight) and not has_amount(weight, spec["dose"]):
         return False
     packs = re.findall(r"(?:№\s*(\d+)|(?<!\d)(\d+)\s*(?:шт\b|штук|капсул|саше|пакет))", name)
     if packs and any(int(a or b) != spec["pack"] for a, b in packs):
@@ -349,6 +353,8 @@ def feedback(raw, site, sku, spec, url, kind):
                     continue
                 label = re.match(r"Количество в упаковке,?\s*шт\.?\s*:\s*(\d+)\b", body, re.I)
                 if label:
+                    if int(label[1]) != spec["pack"]:
+                        continue
                     body = body[label.end():].strip()
                 if body and len(body) < 4000:
                     add(body, dates[-1][0])
@@ -431,6 +437,49 @@ def confirms_feedback_page(raw, site, sku, spec, url):
     return False
 
 
+def review_offer(raw, sku, spec, url):
+    """Use only the Ozon product header above the reviews, never amounts in buyer text."""
+    doc = document(raw)
+    code = url_card(OZ, url)[1]
+    verify(doc, OZ, code)
+    etree.strip_elements(doc, "script", "style", "noscript", "svg", with_tail=False)
+    for anchor in doc.xpath('//a[contains(@href,"/product/")]'):
+        try:
+            linked = url_card(OZ, urljoin(ROOTS[OZ], anchor.get("href")))[1]
+        except ValueError:
+            continue
+        title = clean(anchor)
+        if linked != code or not matches(title, sku, spec):
+            continue
+        prefix, _, tail = clean(doc).partition(title)
+        header = re.split(r"Краткие характеристики|Отзывы о товаре|Вам помог этот отзыв|Похожие товары|Другие предложения",
+                          tail[:1300], maxsplit=1, flags=re.I)[0]
+        if not re.search(r"В корзину|Купить сейчас", header, re.I) or "₽" not in header:
+            return None
+        from html import escape
+        city = "Москва" if re.search(r"\bМосква\b", prefix[:600]) else ""
+        fragment = f"<p>{city} Артикул: {code}</p><h1>{escape(title)}</h1><div>{escape(header)}</div>"
+        record = parse_card(fragment, OZ, sku, spec, url, None)
+        if record["Цена"] or record["Цена по условию"]:
+            return record
+        break
+    return None
+
+
+def saved_reviews(raw, sku, spec, url):
+    """Parse a saved guest page in memory only, without invoking any network loaders."""
+    if not confirms_feedback_page(raw, OZ, sku, spec, url):
+        raise ValueError("Не подтверждён товар")
+    result = {key: [] for key in HEADERS}
+    row = review_offer(raw, sku, spec, url)
+    if row:
+        result[MAIN].append([row[col] for col in HEADERS[MAIN]])
+    result[TEXTS] = list(feedback(raw, OZ, sku, spec, url, "Отзывы").values())
+    result[LOG].append([sku, OZ, "Импорт HTML", "Сохранённая страница, время импорта по Москве", 0,
+                        extra_url(OZ, url, "Отзывы")])
+    return result
+
+
 def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, sites=(WB, OZ),
             fallback=None, direct=None, probe=None):
     links = settings(data_dir)
@@ -453,7 +502,9 @@ def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, si
             if paid:
                 return None, *zenrows_error(exc)
             exc.close()
-            return None, f"Сайт HTTP {exc.code}", "", False
+            if exc.code in (301, 302, 303, 307, 308):
+                return None, f"HTTP {exc.code} · повторное или недопустимое перенаправление", "", False
+            return None, f"HTTP {exc.code}", "", False
         except (TimeoutError, OSError):
             return None, "Ошибка сети или тайм-аут", "", paid
         except Exception:
@@ -554,8 +605,26 @@ def collect(catalog, data_dir, fetch, limit=32, no_ai=True, *, detailed=True, si
         code = url_card(site, url)[1]
         if (site, code, sku) not in confirmed and not confirms_feedback_page(raw, site, sku, spec, url):
             return "Не подтверждены товар и артикул на странице отзывов"
+        recovered = False
+        key = site, code, sku
+        current = confirmed.get(key)
+        if site == OZ and kind == "Отзывы" and (not current or (
+                not current["Цена"] and not current["Цена по условию"] and current["Наличие"] != "Нет в наличии")):
+            try:
+                price = review_offer(raw, sku, spec, url)
+            except (ValueError, TypeError, etree.Error):
+                price = None
+            if price:
+                if current:
+                    for col in ("Цена", "Цена по условию", "Условие", "Наличие", "Регион"):
+                        current[col] = price[col]
+                else:
+                    confirmed[key] = price
+                recovered = True
         rows = feedback(raw, site, sku, spec, url, kind)
         samples.update(rows)
+        if recovered:
+            return f"Получена цена со страницы отзывов. Текстов: {len(rows)}"
         return f"Текстов: {len(rows)}" if rows else "Нет доступных текстов с подтверждённым товаром"
 
     def collect_cards(tasks):

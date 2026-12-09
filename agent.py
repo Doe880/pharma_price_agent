@@ -13,11 +13,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from http.client import HTTPException
+from http.cookiejar import CookieJar
 from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener, urlopen
 
 from dotenv import load_dotenv
 
@@ -95,9 +96,28 @@ def kopecks(value):
         raise ValueError("Некорректная цена") from exc
 
 
+class MarketRedirect(HTTPRedirectHandler):
+    """Keep redirects on the original HTTPS host and the same listing, with a short loop limit."""
+    max_repeats = 2
+    max_redirections = 4
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlsplit(req.full_url), urlsplit(newurl)
+        if new.scheme != "https" or new.netloc != old.netloc:
+            return None
+        def resource(path):
+            return re.sub(r"^/product/(?:[a-z0-9-]+-)?(\d{5,14})(?=/|$)", r"/product/\1", path).rstrip("/")
+        if resource(old.path) != resource(new.path):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_html(url):
     request = Request(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "ru-RU"})
-    with urlopen(request, timeout=15) as response:
+    # Some public listings set a session cookie before redirecting back to the product.
+    # Each call gets an isolated, in-memory guest session. Never use it for the provider API.
+    opener = build_opener(MarketRedirect(), HTTPCookieProcessor(CookieJar())).open if mp.allowed(url) else urlopen
+    with opener(request, timeout=15) as response:
         if urlsplit(response.url).hostname != urlsplit(url).hostname:
             raise ValueError("Страница перенаправлена на другой сайт")
         raw = response.read(6_000_001)
@@ -179,7 +199,10 @@ def zenrows_html(url, key, *, render=False):
     if not market and (target.scheme != "https" or not allowed or target.query or target.fragment):
         raise ValueError("URL вне разрешённых карточек")
     options = {"js_render": "true", "premium_proxy": "true"} if market and render else {"mode": "auto"}
-    params = urlencode({"url": url, "apikey": key, "proxy_country": "ru", **options})
+    # Do not repeat the same regional routing constraint on both Ozon attempts.
+    if not (market and render and target.netloc == "www.ozon.ru"):
+        options["proxy_country"] = "ru"
+    params = urlencode({"url": url, "apikey": key, **options})
     request = Request("https://api.zenrows.com/v1/?" + params, headers={"Accept": "text/html"})
     size = 12_000_000 if market else 6_000_000
     with build_opener(NoRedirectHandler()).open(request, timeout=100 if market else 90) as response:

@@ -56,6 +56,57 @@ def edit_links(data_dir):
                     st.error("Не удалось записать список ссылок.")
 
 
+def saved_ozon(data_dir, table):
+    with st.expander("Ozon · загрузить сохранённую страницу отзывов без ZenRows"):
+        st.caption("Если автоматический сбор не сработал, откройте ссылку в окне инкогнито без входа "
+                   "в аккаунт. Дождитесь цен и отзывов, прокрутите страницу, нажмите Ctrl+S и выберите "
+                   "«Веб-страница полностью». Загрузите только файл .html или .htm до 12 МБ, без папки ресурсов. "
+                   "Файл обрабатывается на сервере приложения. Не загружайте страницы с личными данными.")
+        try:
+            links = mp.settings(data_dir)
+        except (ValueError, OSError):
+            st.warning("Проверьте сохранённые ссылки на карточки.")
+            return
+        choices = [(sku, url) for sku in mp.QUERIES for url in links["Ozon|" + sku]]
+        if not choices:
+            st.info("Сначала укажите прямую ссылку на карточку Ozon в настройках.")
+            return
+        sku, url = st.selectbox("Карточка для файла", choices, key="mp_saved_link",
+            format_func=lambda pair: mp.QUERIES[pair[0]] + " · " + mp.url_card(mp.OZ, pair[1])[1])
+        code = mp.url_card(mp.OZ, url)[1]
+        st.link_button("Открыть отзывы на Ozon", mp.extra_url(mp.OZ, url, "Отзывы"))
+        upload = st.file_uploader("Страница отзывов Ozon", type=["html", "htm"], key="mp_file_" + code)
+        if upload is None:
+            return
+        if upload.size > 12_000_000:
+            st.error("Файл больше 12 МБ. Сохраните страницу с меньшим количеством отзывов.")
+            return
+        from agent import ROOT, MONEY_FORMAT, format_table
+        from openpyxl import Workbook
+        from io import BytesIO
+        try:
+            spec = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8"))["products"][sku]
+            report = mp.saved_reviews(upload.getvalue().decode("utf-8-sig"), sku, spec, url)
+        except (ValueError, TypeError, mp.etree.Error, RecursionError):
+            st.warning("Не удалось подтвердить товар. Проверьте артикул, название, упаковку и формат HTML.")
+            return
+        if not report[mp.MAIN] and not report[mp.TEXTS]:
+            st.warning("В файле нет распознанных цен и отзывов. Проверьте, что они видны в сохранённой странице.")
+            return
+        st.caption("Отдельный результат из файла. Время в таблице — момент импорта. Дата актуальности цен "
+                   "зависит от сохранённой страницы. История и автоматические отчёты не изменены.")
+        for name, fields in [(mp.MAIN, ["Артикул", "Цена", "Цена по условию", "Условие", "Регион", "Время МСК"]),
+                             (mp.TEXTS, ["Артикул", "Дата", "Текст", "Источник"])]:
+            if report[name]:
+                table(pd.DataFrame(report[name], columns=mp.HEADERS[name])[fields])
+        book = Workbook()
+        book.remove(book.active)
+        mp.add_sheets(book, report, format_table, MONEY_FORMAT)
+        output = BytesIO()
+        book.save(output)
+        st.download_button("Скачать данные из файла в Excel", output.getvalue(), f"ozon_import_{code}.xlsx")
+
+
 def quick_check(data_dir, table):
     with st.expander("Проверить один товар · цена и отзывы"):
         st.caption("Проверка без запуска аптек и ИИ. Использует первую сохранённую ссылку или поиск. "
@@ -100,6 +151,7 @@ def render(data_dir, data, filters, table, chart):
     st.caption("Хепиклим форте, Инстиго для него и для неё, Амула Про. Данные гостевой витрины. "
                "Регион указан по странице. Фильтр города аптек здесь не применяется.")
     quick_check(data_dir, table)
+    saved_ozon(data_dir, table)
     edit_links(data_dir)
     checks = data(mp.LOG)
     if checks.empty:
@@ -120,7 +172,10 @@ def render(data_dir, data, filters, table, chart):
     kpi[4].metric("Вызовов ZenRows за сбор", total)
     scoped_checks = subset(mp.LOG)
     failed = scoped_checks["Результат"].fillna("").str.contains("HTTP 422", regex=False)
-    if offers.empty and failed.any():
+    if offers.empty and scoped_checks["Результат"].fillna("").str.contains("RESP001", regex=False).any():
+        st.warning("ZenRows не получил страницу (RESP001). Наличие и цены неизвестны. Для Ozon можно "
+                   "загрузить сохранённую страницу отзывов выше без повторных вызовов ZenRows.")
+    elif offers.empty and failed.any():
         st.warning("ZenRows вернул HTTP 422. Текущие цены не подтверждены. Это не означает, что товара нет. "
                    "Откройте «Проверить один товар · цена и отзывы» выше. Результаты отдельных попыток приведены ниже.")
     elif offers.empty:
@@ -170,9 +225,13 @@ def render(data_dir, data, filters, table, chart):
     st.caption("Накопленные тексты из доступной части страниц. Счётчики площадок могут включать другие варианты товара. "
                "В колонке «Первый сбор» указана дата обнаружения текста.")
     if texts.empty:
-        st.info("Подтверждённых текстов пока нет. Проверьте, включён ли сбор отзывов и вопросов.")
+        if scoped_checks["Этап"].isin(["Отзывы", "Вопросы"]).any():
+            st.info("Сбор текстов запускался. Подтверждённых отзывов и вопросов в выборке нет. "
+                    "См. «Результаты запросов и пропуски».")
+        else:
+            st.info("В выборке нет отдельных проверок отзывов. Проверьте настройки сбора и доступность карточек.")
         return
-    kind = st.radio("Показать тексты", ["Вопросы", "Отзывы"], horizontal=True)
+    kind = st.radio("Показать тексты", ["Отзывы", "Вопросы"], index=0 if texts["Тип"].eq("Отзывы").any() else 1, horizontal=True)
     items = texts[texts["Тип"] == kind].copy()
     query = st.text_input("Найти слово в вопросах и отзывах")
     if query:

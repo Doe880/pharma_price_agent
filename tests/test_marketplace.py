@@ -274,3 +274,66 @@ class MarketplaceTests(unittest.TestCase):
             self.assertIn("--skip-pharmacy-zenrows", cmd)
             self.assertNotIn("test-key", str(cmd))
             self.assertEqual(fake_run.call_args.kwargs["env"]["ZENROWS_API_KEY"], "test-key")
+
+    def test_ozon_ingredient_amount_and_review_header(self):
+        title = "Хепиклим Форте, изофлавоны сои 80 мг, магний, капсулы 30 шт"
+        self.assertTrue(mp.matches(title, SKU, SPEC))
+        for bad in [title + " 600 мг", title.replace("30 шт", "60 шт"), title.replace("изофлавоны сои", "")]:
+            self.assertFalse(mp.matches(bad, SKU, SPEC))
+        page = (f'<p>Москва</p><a href="{OFFER}">{title}</a>1 415 ₽ С банками 1 459 ₽ С другими банками '
+                f'48 ₽ за 1 шт В корзину <h2>Краткие характеристики</h2><h1>Отзывы о товаре 407 {title}</h1>' + REVIEWS)
+        def provider(url):
+            if url.endswith("/reviews/"):
+                return page
+            return self.denied(url)
+        result = mp.collect(CATALOG, self.directory, provider, probe=(SKU, mp.OZ), fallback=provider)
+        self.assertEqual(result[mp.MAIN][0][5:7], [1459, 1415])
+        self.assertEqual(len(result[mp.TEXTS]), 1)
+        self.assertIn("цена со страницы отзывов", str(result[mp.LOG]))
+        saved = mp.saved_reviews(page, SKU, SPEC, OFFER)
+        self.assertEqual(saved[mp.MAIN][0][5:7], [1459, 1415])
+        self.assertEqual(saved[mp.TEXTS], result[mp.TEXTS])
+        self.assertEqual(saved[mp.LOG][0][4], 0)
+        self.assertFalse((self.directory / "marketplaces.sqlite3").exists())
+        with self.assertRaises(ValueError):
+            mp.saved_reviews(page.replace("152369555", "152369556"), SKU, SPEC, OFFER)
+        no_price = page.replace("1 415 ₽ С банками 1 459 ₽ С другими банками", "").replace(
+            "Хорошая упаковка", "Купил за 999 ₽ С другими банками В корзину")
+        self.assertFalse(mp.saved_reviews(no_price, SKU, SPEC, OFFER)[mp.MAIN])
+        self.assertFalse(mp.saved_reviews(page.replace("шт: 30", "шт: 60"), SKU, SPEC, OFFER)[mp.TEXTS])
+
+    def test_guest_cookie_redirect_guard(self):
+        from urllib.request import Request, HTTPCookieProcessor
+        handler = agent.MarketRedirect()
+        for bad in ["https://example.org/product/152369555/", OFFER.replace("https:", "http:"),
+                    OFFER.replace("152369555", "152369556"), OFFER + "reviews/", "https://www.ozon.ru/login"]:
+            self.assertIsNone(handler.redirect_request(Request(OFFER), None, 307, "", {}, bad))
+        target = "https://www.ozon.ru/product/152369555/?ref=listing"
+        self.assertEqual(handler.redirect_request(Request(OFFER), None, 307, "", {}, target).full_url, target)
+        with patch.object(agent, "build_opener") as opener:
+            data = io.BytesIO(b"ok")
+            data.url = target
+            opener.return_value.open.return_value = data
+            self.assertEqual(agent.fetch_html(OFFER), "ok")
+            self.assertTrue(any(isinstance(h, HTTPCookieProcessor) for h in opener.call_args.args))
+
+    def test_regional_routing_on_ozon_retry_only(self):
+        for url, render, country in [(OFFER, False, ["ru"]), (OFFER, True, None), (WB, True, ["ru"])]:
+            with patch.object(agent, "build_opener") as opener:
+                opener.return_value.open.return_value = io.BytesIO(b"ok")
+                agent.zenrows_html(url, "key", render=render)
+                query = parse_qs(urlsplit(opener.return_value.open.call_args.args[0].full_url).query)
+                self.assertEqual(query.get("proxy_country"), country)
+
+    def test_import_ui_without_zenrows(self):
+        page = (f'<a href="{OFFER}">{NAME}</a>1 459 ₽ С другими банками В корзину '
+                f'<h2>Краткие характеристики</h2><h1>Отзывы о товаре {NAME}</h1>' + REVIEWS)
+        uploaded = io.BytesIO(page.encode())
+        uploaded.size = len(uploaded.getvalue())
+        with patch.dict(os.environ, {"PHARMA_DATA_DIR": str(self.directory), "ZENROWS_API_KEY": ""}), \
+                patch("streamlit.file_uploader", return_value=uploaded), patch.object(agent, "zenrows_html") as send:
+            app = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=30).run()
+            self.assertFalse(app.exception, list(app.exception))
+            self.assertTrue(any("Скачать данные из файла" in b.label for b in app.get("download_button")))
+            send.assert_not_called()
+            self.assertFalse((self.directory / "marketplaces.sqlite3").exists())
