@@ -72,32 +72,57 @@ def network_prices(lines):
     return list(offers.values())
 
 
-def visible_reviews(doc, card, spec):
-    # The review carousel can span several forms. Require the exact linked pack.
+def visible_reviews(doc, card, candidates):
+    # Uteka links the pack caption to a shared /reviews/ page. Match its text,
+    # never the surrounding page alone: even the two Instigo variants are mixed.
     root = doc.find("body")
     if root is None:
-        return []
-    for link in root.xpath('.//a[contains(@href,"/product/")]'):
-        marker = " MATCHSKU " if same_page(link.get("href"), card) and matches(text(link), spec) else " OTHERSKU "
+        return {}
+    targets = []
+    for link in root.xpath(".//a[@href]"):
+        href = link.get("href")
+        try:
+            target = urlsplit(urljoin(card["url"], href))
+        except ValueError:
+            continue
+        direct = target.path.startswith("/product/")
+        if not direct and not target.path.rstrip("/").endswith("/reviews"):
+            continue
+        caption = text(link)
+        if not direct and not re.search(r"\d+\s*шт\b", caption, re.I):
+            continue
+        matches_for_link = [
+            c["sku"] for c, product in candidates
+            if target.hostname == "uteka.ru" and (not direct or same_page(href, c))
+            and matches(caption, product)
+        ]
+        targets.append(matches_for_link[0] if len(matches_for_link) == 1 else None)
         link.clear(keep_tail=True)
-        link.text = marker
-    rows = []
+        link.text = f" \ue000{len(targets) - 1}\ue001 "
+    rows = {}
     for block in re.split(r"\bОтветить\b", text(root))[:-1]:
         dates = list(DATE.finditer(block))
         if not dates:
             continue
         date = dates[-1]
-        chunk = block[date.end():].strip()
-        if "MATCHSKU" not in chunk or "OTHERSKU" in chunk:
+        chunk = block[date.end():]
+        markers = list(re.finditer(r"\ue000(\d{1,7})\ue001", chunk))
+        if len(markers) != 1:
             continue
-        body = chunk.split("MATCHSKU")[-1].strip()
+        marker = markers[0]
+        index = int(marker[1])
+        if index >= len(targets) or not targets[index]:
+            continue
+        body = chunk[marker.end():].strip()
         if body and len(body) <= 10000:
-            rows.append({"datePublished": f"{date[3]}-{MONTHS.index(date[2])+1:02}-{int(date[1]):02}",
-                         "reviewBody": body})
+            rows.setdefault(targets[index], []).append({
+                "datePublished": f"{date[3]}-{MONTHS.index(date[2])+1:02}-{int(date[1]):02}",
+                "reviewBody": body,
+            })
     return rows
 
 
-def extract(raw, card, spec, city, *, reviews=False):
+def extract(raw, card, spec, city, *, reviews=False, candidates=None):
     try:
         doc = html.document_fromstring(raw)
     except etree.ParserError as exc:
@@ -141,7 +166,8 @@ def extract(raw, card, spec, city, *, reviews=False):
                 if target.get("name") and not matches(target["name"], spec):
                     continue
             verified.append(review)
-        return {"review": [*verified, *visible_reviews(doc, card, spec)],
+        by_sku = visible_reviews(doc, card, candidates or [(card, spec)])
+        return {"review": [*verified, *by_sku.pop(card["sku"], [])], "related": by_sku,
                 "aggregateRating": {"reviewCount": count if count.isdecimal() else "н/д"}}
 
     def price_after(label):

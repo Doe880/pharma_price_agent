@@ -440,6 +440,8 @@ with review_tab:
             texts = pd.concat([texts, archive], ignore_index=True).drop_duplicates(
                 ["SKU", "Аптека", "Дата отзыва", "Текст отзыва"], keep="first")
     texts = filters(texts, geo=False)
+    uteka_counts = (texts.loc[texts["Аптека"].eq("Ютека"), "SKU"].value_counts()
+                    if not texts.empty else pd.Series(dtype=int))
     filtered_checks = filters(checks)
     if {"Площадка", "Диагностика"} <= set(filtered_checks):
         blocked = filtered_checks["Диагностика"].fillna("").str.startswith("HTTP 403")
@@ -459,8 +461,14 @@ with review_tab:
         table(texts.drop(columns=["SKU", "Бренд"]), row_height=100)
     if not coverage.empty:
         st.subheader("Рейтинг и отзывы на Ютеке")
-        st.caption("Счётчик сайта может включать больше отзывов, чем доступно текстов на странице.")
-        table(coverage[["Товар", "Рейтинг", "Отзывов на сайте", "Время МСК", "Карточка"]])
+        st.caption("На карточках доступна часть отзывов. Тексты в отчёте накоплены за все сборы до даты отчёта, "
+                   "повторы исключены. Отзыв относится к упаковке, указанной самим покупателем или площадкой.")
+        ratings = coverage.copy()
+        ratings["Текстов в отчёте"] = ratings["SKU"].map(uteka_counts).fillna(0).astype(int)
+        table(ratings[["Товар", "Рейтинг", "Отзывов на сайте", "Текстов в отчёте", "Время МСК", "Карточка"]])
+        if not ratings["Текстов в отчёте"].sum():
+            st.info("В этом отчёте текстов с Ютеки нет. Нажмите «Собрать свежие данные». "
+                    "Если карточка не загрузилась, подробности есть на вкладке «Цены» → «Все проверки и ссылки».")
     st.subheader("Анализ тем")
     reviews = filters(data("Отзывы по темам"), geo=False)
     if reviews.empty:

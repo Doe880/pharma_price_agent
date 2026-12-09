@@ -24,6 +24,9 @@ CARD_ACTIONS = {
 
 def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
     reviews, promotions, history, diagnostics = {}, [], [], []
+    uteka_cards = {c["sku"]: c for c in catalog["cards"] if c["source"] == uteka.SOURCE}
+    candidates = [(c, catalog["products"][sku]) for sku, c in uteka_cards.items()]
+    grouped, counters = defaultdict(dict), {}
     for card in catalog["cards"]:
         url, source, sku = (card[field] for field in ("url", "source", "sku"))
         try:
@@ -31,7 +34,8 @@ def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
                 raise ValueError("Карточка не загрузилась")
             if source == uteka.SOURCE:
                 document = None
-                item = uteka.extract(pages[url], card, catalog["products"][sku], catalog["city"], reviews=True)
+                item = uteka.extract(pages[url], card, catalog["products"][sku], catalog["city"],
+                                     reviews=True, candidates=candidates)
             else:
                 document, item = inspect_document(pages[url], card)
         except (ValueError, etree.ParserError) as exc:
@@ -47,9 +51,18 @@ def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
                 diagnostics.append(["Отзывы", source, sku, "Страница отзывов недоступна. Взята выборка с карточки.", candidate])
         try:
             rows = get_reviews(selected_document, selected_item, card, review_url, day, max_reviews)
+            if source == uteka.SOURCE:
+                for related_sku, samples in item["related"].items():
+                    related = get_reviews(None, {"review": samples}, uteka_cards[related_sku], url, day, max_reviews)
+                    for review in related:
+                        grouped[related_sku].setdefault(review["id"], review)
         except (ValueError, TypeError, AttributeError):
             rows = []
             diagnostics.append(["Отзывы", source, sku, "Формат отзывов изменился", review_url])
+        if source == uteka.SOURCE:
+            counters[sku] = item["aggregateRating"]["reviewCount"]
+            grouped[sku].update({r["id"]: r for r in rows})
+            continue
         for row in rows:
             row["body"] = CONTACTS.sub("[скрыто]", row["body"])
             reviews[row["id"]] = row
@@ -57,8 +70,6 @@ def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
         diagnostics.append(["Отзывы", source, sku,
                             f"Получено текстов: {len(rows)}. Счётчик сайта: {aggregate.get('reviewCount', 'н/д')}.",
                             review_url])
-        if source == uteka.SOURCE:
-            continue
         title = document.xpath("//title/text()")
         if catalog["city"] == "Москва" and title and "в москве" in title[0].casefold():
             found = promo_items(document, item, card)
@@ -67,6 +78,15 @@ def read_retail_cards(catalog, pages, day, max_reviews, fetch_page):
         else:
             diagnostics.append(["Промо", source, sku, "Регион карточки не подтверждён. Промо пропущены.", url])
         history.append((url, (document, item)))
+    # Apply the card limit after merging repeated previews from different pages.
+    for sku, samples in grouped.items():
+        rows = sorted(samples.values(), key=lambda row: row["date"], reverse=True)[:max_reviews]
+        for row in rows:
+            row["body"] = CONTACTS.sub("[скрыто]", row["body"])
+            reviews[row["id"]] = row
+        diagnostics.append(["Отзывы", uteka.SOURCE, sku,
+                            f"Получено текстов: {len(rows)}. Счётчик сайта: {counters.get(sku, 'н/д')}.",
+                            uteka_cards[sku]["url"]])
     return reviews, promotions, dict(history), diagnostics
 
 

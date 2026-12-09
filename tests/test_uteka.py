@@ -81,6 +81,39 @@ class UtekaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             agent.zenrows_html("https://uteka.ru.evil.example/product/galavit-297445/", "fake")
 
+    def test_shared_review_link_uses_caption_and_rejects_untracked_packs(self):
+        path = "/lekarstvennye-sredstva/immunitet/galavit/reviews/"
+        page = self.html.replace(f'<a href="{self.url}">{self.heading}',
+                                 f'<a href="{path}"><b>Галавит</b> 100 мг, суппозитории ректальные, 10 шт.')
+        page += f"""<div>11 ноября 2026 12:05</div>
+            <a href="{path}">Галавит 100 мг, суппозитории ректальные, 15 шт.</a>
+            <div>Лишняя упаковка</div><a>Ответить</a>
+            <div>12 ноября 2026 11:10</div>
+            <a href="https://example.org/reviews/">{self.heading}</a>
+            <div>Посторонняя ссылка</div><a>Ответить</a>"""
+        rows, *_ = market_research.read_retail_cards(self.catalog, {self.url: page}, self.day, 40, None)
+        self.assertEqual([(r["sku"], r["body"]) for r in rows.values()],
+                         [(self.card["sku"], "Удобная упаковка")])
+
+    def test_mixed_instigo_previews_assigned_once_by_variant(self):
+        men, women = [c for c in self.cards if c["sku"].startswith("instigo")]
+        path = "https://uteka.ru/vitaminy/vitaminy-bad/instigo-dlya-nee/reviews/"
+        preview = f"""<h2>Отзывы</h2><p>24 апреля 2026 23:33</p><p>5</p>
+            <a href="{path}">Инстиго для нее капсулы, 30 шт. от 1 136 ₽</a>
+            <p>Удобная упаковка</p><a>Ответить</a>
+            <p>16 июля 2026 00:44</p><p>5</p>
+            <a href="{path}">Инстиго для него капсулы, 30 шт. от 1 513 ₽</a>
+            <span>Достоинства:</span> <span>Цена</span><a>Ответить</a>"""
+        pages = {c["url"]: "<title>Купить в Москве</title><h1>" +
+                 self.catalog["products"][c["sku"]]["brand"] + ", капсулы, 30 шт.</h1>" + preview
+                 for c in (men, women)}
+        for selected in (pages, {women["url"]: pages[women["url"]]}):
+            reviews, *_ = market_research.read_retail_cards(self.catalog, selected, self.day, 40, None)
+            self.assertEqual(len(reviews), 2)
+            self.assertEqual({r["sku"]: r["body"] for r in reviews.values()},
+                             {men["sku"]: "Достоинства: Цена", women["sku"]: "Удобная упаковка"})
+            self.assertTrue(all(r["url"] in selected for r in reviews.values()))
+
     def test_invalid_missing_and_out_of_stock(self):
         for page in [self.html.replace("Москве", "Казани"), self.html.replace("100 мг", "50 мг"),
                      self.html.replace("10 шт.", "20 шт."), self.html.replace("297445", "9207"),
@@ -116,7 +149,8 @@ class UtekaTests(unittest.TestCase):
             path = Path(tmp) / "prices_test.xlsx"
             setup = market_research.prepare_visibility(ROOT / "research_config.json", self.catalog, self.day,
                                                        None, None, agent.datetime.now(agent.MSK))
-            research = market_research.run_research(self.catalog, {self.url: self.html}, Path(tmp) / "research.sqlite3",
+            research = market_research.run_research(self.catalog, {self.url: self.html.replace('<a href="' + self.url, '<a href="/galavit/reviews/')},
+                                                    Path(tmp) / "research.sqlite3",
                                                     self.day, True, setup, None)
             agent.write_report(path, self.catalog, current, history, overview, changes, "", self.day, research)
             book = load_workbook(path)
@@ -134,6 +168,9 @@ class UtekaTests(unittest.TestCase):
             tabs = {t.label: t for t in app.tabs}
             self.assertEqual(tabs["Аптечное покрытие"].dataframe[0].value["Аптек в наличии"].iloc[0], 3145)
             self.assertIn("Ютека", tabs["Отзывы"].multiselect[0].options)
+            ratings = tabs["Отзывы"].dataframe[1].value
+            self.assertEqual(ratings["Текстов в отчёте"].iloc[0], 1)
+            self.assertEqual(ratings["Отзывов на сайте"].iloc[0], 9)
             self.assertEqual(tabs["Цены"].dataframe[0].value["Тип цены"].iloc[0], "От")
             app.sidebar.multiselect[0].set_value(["amulapro-powder-5g-30"]).run()
             self.assertFalse(app.exception, list(app.exception))
