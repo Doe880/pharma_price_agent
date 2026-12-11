@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from lxml import etree
 
-from internet_channels import serp_results, social_page, threads_results
+from internet_channels import zenserp_results, social_page, threads_results
 from internet_search import brave_results, classify_pages, discovery_queries, openai_sources
 from internet_sources import Fetcher, brand_mentions, canonical, duplicate_group, feed_links, index_links, normalize, parse_page
 
@@ -41,7 +41,7 @@ META = (
     "Учтены только страницы, на которых подтверждено упоминание бренда.",
     "Обнаружено — дата первого сбора. Дата публикации заполняется по данным страницы.",
     "Группа объединяет одинаковые и близкие тексты. Метрики упоминаний считаются по уникальным группам.",
-    "Позиции Brave Search, Google / Яндекс через SerpApi и импортированной выдачи относятся к указанному провайдеру и региону.",
+    "Позиции Brave Search, Google / Яндекс через Zenserp и импортированной выдачи относятся к указанному провайдеру и региону.",
     "Threads API и поиск индексируемых постов дают частичную выборку, а не все упоминания платформы.",
     "Порядок найденных источников OpenAI не является позицией в поисковой выдаче.",
     "Новая строка ассортимента означает первое наблюдение источника; дату вывода продукта нужно проверить.",
@@ -155,9 +155,6 @@ def load_config(path=ROOT / "internet_config.json", comparison=None):
     location = config.get("google_location")
     if location is not None and (not isinstance(location, str) or not 1 <= len(location) <= 150):
         raise ValueError("Неверное название региона Google")
-    region_id = config.get("yandex_region_id")
-    if region_id is not None and (type(region_id) is not int or region_id < 1):
-        raise ValueError("Неверный код региона Яндекса")
     config["all_brands"] = brands
     return config
 
@@ -268,37 +265,39 @@ def _collect(db, config, sources, api_key, use_search, no_ai):
     if use_search:
         queries = discovery_queries(brands, config.get("channels", []))
         state = db.execute("SELECT value FROM web_state WHERE key='query_cursor_v2'").fetchone()
-        cursor = int(state["value"]) if state else 0
+        initial_cursor = int(state["value"]) if state else 0
         configured = config.get("search_providers", ["auto"])
         providers = []
         for provider in configured:
             if provider == "auto" and (key or os.getenv("BRAVE_SEARCH_API_KEY")):
                 providers.append(provider)
-            elif provider in {"google", "yandex"} and os.getenv("SERPAPI_API_KEY"):
+            elif provider in {"google", "yandex"} and os.getenv("ZENSERP_API_KEY"):
                 providers.append(provider)
         if not providers:
-            diagnostic(db, "", "info", "API-поиск отключён: нужны OPENAI_API_KEY, BRAVE_SEARCH_API_KEY или SERPAPI_API_KEY.")
-        if set(configured) & {"google", "yandex"} and not os.getenv("SERPAPI_API_KEY"):
-            diagnostic(db, "", "info", "Google / Яндекс через SerpApi не подключены: задайте SERPAPI_API_KEY.")
-        attempts = min(config["max_discovery_queries"], len(queries)) if providers else 0
+            diagnostic(db, "", "info", "API-поиск отключён: нужны OPENAI_API_KEY, BRAVE_SEARCH_API_KEY или ZENSERP_API_KEY.")
+        if set(configured) & {"google", "yandex"} and not os.getenv("ZENSERP_API_KEY"):
+            diagnostic(db, "", "info", "Google / Яндекс через Zenserp не подключены: задайте ZENSERP_API_KEY.")
+        saved_cursors = dict(db.execute("SELECT key,value FROM web_state WHERE key LIKE 'search_offset:%'"))
+        offsets = {p: int(saved_cursors.get("search_offset:" + p, initial_cursor)) for p in providers}
+        attempts = min(config["max_discovery_queries"], len(queries) * len(providers))
         provider_state = db.execute("SELECT value FROM web_state WHERE key='provider_cursor'").fetchone()
         provider_cursor = int(provider_state["value"]) if provider_state else 0
         batches = []
         for index in range(attempts):
-            brand, query = queries[(cursor + index) % len(queries)]
             selected = providers[(provider_cursor + index) % len(providers)]
+            brand, query = queries[offsets[selected] % len(queries)]
+            offsets[selected] += 1
             stamp = utc_now()
             try:
                 search_region = region
                 if selected in {"google", "yandex"}:
-                    rows, depth = serp_results(query, os.environ["SERPAPI_API_KEY"], selected,
-                                              config["country"], config["city"], config.get("yandex_region_id"),
-                                              config.get("google_location"))
-                    provider = ("Google" if selected == "google" else "Яндекс") + " / SerpApi"
+                    rows, depth = zenserp_results(query, os.environ["ZENSERP_API_KEY"], selected,
+                                                 config["country"], config["city"], config.get("google_location"))
+                    provider = ("Google" if selected == "google" else "Яндекс") + " / Zenserp"
                     if selected == "google":
                         search_region = "Google: " + (config.get("google_location") or region)
                     if selected == "yandex":
-                        search_region = "Яндекс lr=" + str(config.get("yandex_region_id") or "по умолчанию")
+                        search_region = "yandex.com · регион по умолчанию"
                 elif os.getenv("BRAVE_SEARCH_API_KEY"):
                     rows, depth = brave_results(query, os.environ["BRAVE_SEARCH_API_KEY"], config["country"])
                     provider = "Brave Search"
@@ -312,7 +311,8 @@ def _collect(db, config, sources, api_key, use_search, no_ai):
                 diagnostic(db, "", "error", f"Поиск {query}: {error}")
         discovered = [source for batch in zip_longest(*batches) for source in batch if source is not None]
         with db:
-            db.execute("INSERT OR REPLACE INTO web_state VALUES('query_cursor_v2',?)", (str(cursor + attempts),))
+            db.executemany("INSERT OR REPLACE INTO web_state VALUES(?,?)",
+                           [("search_offset:" + p, str(n)) for p, n in offsets.items()])
             db.execute("INSERT OR REPLACE INTO web_state VALUES('provider_cursor',?)", (str(provider_cursor + attempts),))
         token = os.getenv("THREADS_ACCESS_TOKEN", "").strip()
         if token and config.get("threads_enabled", True):

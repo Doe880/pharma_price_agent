@@ -79,19 +79,19 @@ def render(data_dir, selected_brands, api_key, table, chart):
 
     providers = st.multiselect("Поисковые API", ["auto", "google", "yandex"],
                                default=config.get("search_providers", ["auto"]),
-                               format_func=lambda value: {"auto": "OpenAI / Brave", "google": "Google / SerpApi",
-                                                          "yandex": "Яндекс / SerpApi"}[value])
+                               format_func=lambda value: {"auto": "OpenAI / Brave", "google": "Google / Zenserp",
+                                                          "yandex": "Яндекс / Zenserp"}[value])
     config["search_providers"] = providers
-    if set(providers) & {"google", "yandex"} and not os.getenv("SERPAPI_API_KEY"):
-        st.caption("Google и Яндекс: задайте SERPAPI_API_KEY в Secrets или окружении.")
+    if set(providers) & {"google", "yandex"} and not os.getenv("ZENSERP_API_KEY"):
+        st.caption("Google и Яндекс: задайте ZENSERP_API_KEY в Secrets или окружении.")
     token_present = bool(os.getenv("THREADS_ACCESS_TOKEN"))
     config["threads_enabled"] = st.checkbox("Получать публичные посты через Threads API", value=token_present and config.get("threads_enabled", True),
                                             disabled=not token_present)
-    available_search = bool(api_key or os.getenv("BRAVE_SEARCH_API_KEY") or os.getenv("SERPAPI_API_KEY")
+    available_search = bool(api_key or os.getenv("BRAVE_SEARCH_API_KEY") or os.getenv("ZENSERP_API_KEY")
                             or (token_present and config["threads_enabled"]))
     search = st.checkbox("Искать новые страницы через API", value=available_search,
                          disabled=not available_search,
-                         help="OpenAI, Brave и SerpApi используют свои ключи и тарифы. Threads API подключается отдельным токеном.")
+                         help="OpenAI, Brave и Zenserp используют свои ключи и тарифы. Threads API подключается отдельным токеном.")
     st.caption(f"За запуск — до {config['max_pages']} страниц, {config['max_discovery_queries']} веб-поисковых запросов "
                f"суммарно по провайдерам и {config.get('max_threads_queries', 2)} запросов Threads при включённом API. "
                "Группы источников и бренды проверяются по очереди между запусками.")
@@ -176,7 +176,7 @@ def render(data_dir, selected_brands, api_key, table, chart):
     with tabs[4]:
         search_rows = selected_rows(report, "Поиск в интернете", chosen)
         table(search_rows, "Нет поисковых срезов. Включите API-поиск либо импортируйте выдачу через CLI.")
-        st.caption("Числовые позиции есть у Brave Search, Google / Яндекс через SerpApi и импортированной выдачи. "
+        st.caption("Числовые позиции есть у Brave Search, Google / Яндекс через Zenserp и импортированной выдачи. "
                    "Для источников OpenAI позиция остаётся пустой.")
         if not search_rows.empty:
             ranked = search_rows[(search_rows["Провайдер"] != "OpenAI web search")

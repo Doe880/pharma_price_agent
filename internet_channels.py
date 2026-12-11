@@ -7,9 +7,12 @@ from urllib.request import Request, urlopen
 from internet_sources import CONTACTS, brand_mentions, canonical, iso_date
 
 
-def get_json(url, label):
+def get_json(url, label, *, api_key=None):
+    request = Request(url, headers={"Accept": "application/json"})
+    if api_key:
+        request.add_unredirected_header("apikey", api_key)
     try:
-        with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=35) as response:
+        with urlopen(request, timeout=35) as response:
             raw = response.read(2_000_001)
         if len(raw) > 2_000_000:
             raise ValueError("size")
@@ -18,42 +21,48 @@ def get_json(url, label):
             raise ValueError("object expected")
         return value
     except HTTPError as error:
+        error.close()
+        if api_key:
+            hints = {401: "проверьте ключ", 403: "проверьте ключ и доступ к поисковику на вашем тарифе",
+                     429: "достигнут лимит запросов"}
+            if error.code in hints:
+                raise ValueError(f"{label} — HTTP {error.code}, {hints[error.code]}") from None
         raise ValueError(f"{label} — HTTP {error.code}") from None
     except (OSError, ValueError, UnicodeError):
         # URLs may contain API keys. Do not expose provider errors or request URLs.
         raise ValueError(f"{label} — ошибка сети или формата ответа") from None
 
 
-def serp_results(query, key, engine, country, city, region_id=None, google_location=None):
+def zenserp_results(query, key, engine, country, city, google_location=None):
     if engine not in {"google", "yandex"}:
         raise ValueError("Неизвестный поисковик")
-    params = {"engine": engine, "api_key": key, "output": "json"}
+    label = "Google / Zenserp" if engine == "google" else "Яндекс / Zenserp"
+    params = {"q": query, "search_engine": engine + ".com"}
     if engine == "google":
-        params.update(q=query, hl="ru", gl=country.lower(), location=google_location or f"{city}, {country}", start=0)
-    else:
-        if len(query) > 400:
-            raise ValueError("Запрос Яндекса длиннее 400 символов")
-        params.update(text=query, lang="ru", yandex_domain="yandex.ru", p=0, groups_on_page=10)
-        if region_id is not None:
-            params["lr"] = region_id
-    value = get_json("https://serpapi.com/search.json?" + urlencode(params), "SerpApi")
-    if value.get("error") or value.get("search_metadata", {}).get("status") != "Success":
-        raise ValueError("SerpApi не завершил поисковый запрос")
-    raw = value.get("organic_results")
-    # A successful empty search is different from a malformed/error response.
-    if raw is None and value.get("search_information", {}).get("organic_results_state") == "Fully empty":
-        raw = []
+        params.update(hl="ru", gl=country.lower(), location=google_location or f"{city}, {country}", num=10)
+    value = get_json("https://app.zenserp.com/api/v2/search?" + urlencode(params), label, api_key=key)
+    if value.get("error") or value.get("errors") or value.get("success") is False:
+        raise ValueError(f"{label} отклонил запрос. Проверьте ключ, тариф и квоту.")
+    raw = value.get("organic")
     if not isinstance(raw, list):
-        raise ValueError("SerpApi не вернул органическую выдачу")
+        raise ValueError(f"{label} вернул ответ без списка organic")
     ranked, seen_urls, seen_ranks = [], set(), set()
-    for item in raw[:10]:
+    # Yandex can omit position. Count original slots before filtering duplicate URLs or widgets.
+    page = raw[:10]
+    zero_based = any(isinstance(item, dict) and type(item.get("position")) is int
+                     and item["position"] == 0 for item in page)
+    for slot, item in enumerate(page, 1):
         if not isinstance(item, dict):
             continue
         rank = item.get("position")
+        if rank is None:
+            rank = slot
+        elif type(rank) is int and zero_based:
+            rank += 1
         if type(rank) is not int or not 1 <= rank <= 100 or rank in seen_ranks:
             continue
         try:
-            link = canonical(item.get("link"))
+            link = canonical(item.get("url"))
         except (TypeError, ValueError):
             continue
         if link in seen_urls:

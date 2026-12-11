@@ -182,7 +182,7 @@ with st.sidebar:
         st.caption("Модель gpt-6-luna. Запрос выполняется по кнопке.")
     include_internet = st.checkbox("Включить интернет-мониторинг", value=True)
     api_available = bool(api_key or any(os.getenv(name) for name in
-                         ("BRAVE_SEARCH_API_KEY", "SERPAPI_API_KEY", "THREADS_ACCESS_TOKEN")))
+                         ("BRAVE_SEARCH_API_KEY", "ZENSERP_API_KEY", "THREADS_ACCESS_TOKEN")))
     use_api = st.checkbox("Использовать подключённые API (ИИ и поиск)", value=False, disabled=not api_available,
                           help="Включает ИИ-разметку и доступные поисковые API. Запросы могут оплачиваться по тарифам провайдеров.")
     zenrows_available = bool(os.getenv("ZENROWS_API_KEY", "").strip())

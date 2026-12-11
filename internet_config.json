@@ -262,7 +262,6 @@
     "google",
     "yandex"
   ],
-  "yandex_region_id": 213,
   "max_threads_queries": 2,
   "threads_posts_per_query": 20,
   "channels": [
